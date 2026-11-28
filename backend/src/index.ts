@@ -776,7 +776,7 @@ initVisits(db as any);
 app.get('/api/v1/connections/family/:familyMemberId', authMiddleware, (req: AuthRequest, res) => {
   const { familyMemberId } = req.params;
   const connections = db.prepare(
-    'SELECT fc.*, u.email as senior_email, u.display_name as senior_name FROM family_connections fc JOIN users u ON fc.senior_id = u.id WHERE fc.family_member_id = ?'
+    'SELECT fc.*, u.email as senior_email, u.display_name as senior_name FROM family_connections fc JOIN users u ON fc.senior_id = u.id WHERE fc.family_member_id = ? ORDER BY fc.created_at DESC'
   ).all(familyMemberId);
   res.json(connections);
 });
@@ -1131,7 +1131,7 @@ app.get('/api/connections/family/:familyMemberId', authMiddleware, (req: AuthReq
     return res.status(403).json({ error: 'Access denied' });
   }
   const connections = db.prepare(
-    'SELECT fc.*, u.email as senior_email, u.display_name as senior_name FROM family_connections fc JOIN users u ON fc.senior_id = u.id WHERE fc.family_member_id = ?'
+    'SELECT fc.*, u.email as senior_email, u.display_name as senior_name FROM family_connections fc JOIN users u ON fc.senior_id = u.id WHERE fc.family_member_id = ? ORDER BY fc.created_at DESC'
   ).all(req.params.familyMemberId);
   res.json(connections);
 });

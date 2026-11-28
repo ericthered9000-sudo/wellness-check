@@ -78,7 +78,14 @@ export default (db: any) => {
     if (!code || !familyMemberId) {
       return res.status(400).json({ error: 'Missing required fields: code, familyMemberId' });
     }
-    
+
+    // GAP3 (bob-hb-multihome-001): mirror POST /api/connections (index.ts ~1074) —
+    // the authenticated user must be the redeeming family member. Generic error
+    // body to keep the response indistinguishable from other redeem failures.
+    if ((req as any).user && (req as any).user.id !== familyMemberId) {
+      return res.status(403).json({ error: 'Connection failed' });
+    }
+
     try {
       // Find the invite code
       const invite = db.prepare('SELECT * FROM invite_codes WHERE code = ?').get(code) as any;
@@ -94,7 +101,36 @@ export default (db: any) => {
       if (new Date(invite.expires_at) < new Date()) {
         return res.status(410).json({ error: 'Connection failed' }); // Generic
       }
-      
+
+      // GAP3 (bob-hb-multihome-001): enforce the same per-senior tier cap as
+      // POST /api/connections (index.ts ~1082-1111) before consuming the code —
+      // a rejected redeem must not burn the invite.
+      const subscription = db.prepare(`
+        SELECT tier FROM subscriptions WHERE user_id = ? AND status = 'active'
+      `).get(invite.senior_id) as any;
+
+      const tier = subscription?.tier || 'free';
+      const tierLimits: Record<string, number> = {
+        free: 1,
+        family: 5,
+        premium: 999999 // unlimited
+      };
+
+      const maxFamilyMembers = tierLimits[tier] || 1;
+
+      const currentCount = db.prepare(`
+        SELECT COUNT(*) as count FROM family_connections WHERE senior_id = ?
+      `).get(invite.senior_id) as { count: number };
+
+      if (currentCount.count >= maxFamilyMembers) {
+        return res.status(403).json({
+          error: 'Subscription limit reached',
+          message: `Your ${tier} plan allows ${maxFamilyMembers} family member${maxFamilyMembers === 1 ? '' : 's'}. Upgrade to add more.`,
+          current: currentCount.count,
+          max: maxFamilyMembers,
+          tier: tier
+        });
+      }
 
       // Mark code as used
       db.prepare('UPDATE invite_codes SET used = 1 WHERE id = ?').run(invite.id);
