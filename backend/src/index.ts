@@ -968,6 +968,39 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_checkout_sessions_user ON checkout_sessions(user_id);
 `);
 
+// bob-hb-be002-fix2-001 (F1): single source of truth for activity event
+// types — the list is DERIVED from the live DB CHECK constraint on
+// activity_events.type (after migrations + schema boot), never hardcoded,
+// so request validation cannot drift from what the DB actually enforces.
+// Both activity POST handlers reject unknown types with 400 before any
+// insert, so a bogus type can no longer reach the CHECK and 500.
+function deriveActivityEventTypes(database: betterSqlite3.Database): string[] {
+  const row = database
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'activity_events'")
+    .get() as { sql?: string } | undefined;
+  const checkMatch = (row?.sql ?? '').match(/CHECK\s*\(\s*type\s+IN\s*\(([^)]*)\)\s*\)/i);
+  if (!checkMatch) return [];
+  return checkMatch[1]
+    .split(',')
+    .map(t => t.trim().replace(/^['"`]+|['"`]+$/g, '').trim())
+    .filter(t => t.length > 0);
+}
+
+// Fail-open if the CHECK cannot be derived (table absent / exotic DDL):
+// log CRITICAL and keep the old behavior (unvalidated type reaching the DB
+// CHECK) rather than bricking activity ingestion with a reject-everything
+// list. In practice the CHECK is always present by this point: fresh
+// volumes get it from the schema CREATE above, existing volumes from the
+// BE002/STEPS guarded migrations.
+const derivedActivityEventTypes = deriveActivityEventTypes(db);
+if (derivedActivityEventTypes.length === 0) {
+  logger.error('F1 CRITICAL: could not derive activity type CHECK from DB — type enum validation disabled');
+}
+const isAllowedActivityEventType = (activityType: unknown): boolean =>
+  derivedActivityEventTypes.length > 0 &&
+  typeof activityType === 'string' &&
+  derivedActivityEventTypes.includes(activityType);
+
 // Migration: Add password_hash column if missing (for existing databases)
 try {
   db.exec(`ALTER TABLE users ADD COLUMN password_hash TEXT;`);
@@ -1186,6 +1219,12 @@ app.post('/api/v1/activity', authMiddleware, (req: AuthRequest, res) => {
     return res.status(400).json({ error: 'Missing required field: type' });
   }
 
+  // bob-hb-be002-fix2-001 (F1): unknown types are rejected BEFORE any insert
+  // so they can never reach the DB CHECK and 500. Zero rows written.
+  if (!isAllowedActivityEventType(type)) {
+    return res.status(400).json({ error: `Invalid activity type: ${type}` });
+  }
+
   const id = `${userId}-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
 
   try {
@@ -1235,6 +1274,11 @@ app.post('/api/v1/activity/batch', authMiddleware, (req: AuthRequest, res) => {
   for (const activity of activities) {
     if (!activity || !activity.type) {
       return res.status(400).json({ error: 'Invalid activity item: missing type' });
+    }
+    // bob-hb-be002-fix2-001 (F1): ANY bogus entry rejects the ENTIRE batch
+    // before the transaction opens, so zero partial rows can be written.
+    if (!isAllowedActivityEventType(activity.type)) {
+      return res.status(400).json({ error: `Invalid activity type: ${activity.type}` });
     }
   }
 

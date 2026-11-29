@@ -69,6 +69,19 @@ function verifyWebhookSignature(payload: string, signature: string): boolean {
   }
 }
 
+// bob-hb-be002-fix2-001 (F2): RevenueCat emits single-L "canceled" in
+// webhook payload statuses, but the subscriptions table CHECK (index.ts)
+// accepts only double-L "cancelled" — writing it verbatim tripped the
+// CHECK and 500'd the cancel path (the money path). Normalize BEFORE any
+// write. Train 1's legacy-unknown fallback map in
+// routes/subscriptions.ts (D-b) remains the authority for Stripe webhook
+// statuses and is intentionally untouched.
+const REVENUECAT_WEBHOOK_CANCEL_STATUS = 'canceled';
+
+export function normalizeRevenueCatStatus(status: string): string {
+  return status === REVENUECAT_WEBHOOK_CANCEL_STATUS ? 'cancelled' : status;
+}
+
 /**
  * Determine tier from RevenueCat entitlements.
  * FAIL-CLOSED: defaults to 'free' on any ambiguity.
@@ -445,12 +458,14 @@ export default (db: betterSqlite3.Database) => {
         case 'EXPIRATION': {
           const { app_user_id } = data;
 
-          // Downgrade to free
+          // Downgrade to free. (F2: the status is normalized to the double-L
+          // spelling the subscriptions CHECK accepts BEFORE the write, and
+          // passed as a bound parameter — never an inline CHECK-tripping literal.)
           db.prepare(`
             UPDATE subscriptions
-            SET tier = 'free', status = 'canceled', updated_at = ?
+            SET tier = 'free', status = ?, updated_at = ?
             WHERE user_id = ?
-          `).run(new Date().toISOString(), app_user_id);
+          `).run(normalizeRevenueCatStatus(REVENUECAT_WEBHOOK_CANCEL_STATUS), new Date().toISOString(), app_user_id);
 
           logger.info(`[RevenueCat] Subscription canceled for user ${app_user_id}`);
           break;
