@@ -552,10 +552,21 @@ export default (db: betterSqlite3.Database) => {
           `).get(stripeSubId) as any;
 
           if (sub) {
-            const status = subscription.status === 'active' ? 'active' :
-                          subscription.status === 'trialing' ? 'trialing' :
-                          subscription.status === 'canceled' ? 'canceled' :
-                          subscription.status === 'unpaid' ? 'unpaid' : 'active';
+            // train-bob-hb-train1-001 (D-b): Stripe sends single-L 'canceled',
+            // but the subscriptions CHECK (index.ts DDL) mandates double-L
+            // 'cancelled' — writing it verbatim violated the CHECK and 500'd.
+            // Explicit map plus legacy fallback: unknown/older status strings
+            // land as 'unpaid' instead of crashing the webhook.
+            const statusMap: Record<string, string> = {
+              active: 'active',
+              trialing: 'trialing',
+              canceled: 'cancelled',
+              cancelled: 'cancelled',
+              unpaid: 'unpaid',
+              expired: 'expired',
+              past_due: 'unpaid',
+            };
+            const status = statusMap[subscription.status ?? ''] ?? 'unpaid';
 
             const currentPeriodEnd = (subscription as any).current_period_end || 0;
 
@@ -575,9 +586,10 @@ export default (db: betterSqlite3.Database) => {
           const subscription = event.data.object as Stripe.Subscription;
           const stripeSubId = subscription.id;
 
-          // Mark subscription as canceled
+          // Mark subscription as cancelled (DB CHECK spelling; Stripe's
+          // single-L 'canceled' is mapped here — see the updated handler).
           db.prepare(`
-            UPDATE subscriptions SET status = 'canceled', updated_at = datetime('now')
+            UPDATE subscriptions SET status = 'cancelled', updated_at = datetime('now')
             WHERE stripe_subscription_id = ?
           `).run(stripeSubId);
 

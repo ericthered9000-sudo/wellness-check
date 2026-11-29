@@ -21,6 +21,7 @@ import { initVisits } from './visits';
 import { setDb as setMedsDb, initMedicationTables } from './medications';
 import { setMedicationsRouteDb } from './routes/medications';
 import { setVisitsRouteDb } from './routes/visits';
+import { setReportsDb } from './reports';
 import { checkPermission, PERMISSION_LEVELS } from './permissions';
 import authRouter from './routes/auth';
 import { authMiddleware } from './middleware/auth';
@@ -413,6 +414,370 @@ function runBe002ActivityEventsMigration(
   }
 }
 
+// train-bob-hb-train1-001 (F2): guarded startup migration for
+// activity_events.type — widen the CHECK to the full ten-value vocabulary
+// (adds 'steps'; volumes still missing earlier tokens such as 'fall' are
+// rebuilt in the same pass). Same guarded structure as
+// runBe002ActivityEventsMigration: content-based idempotence (zero writes
+// when the CHECK already lists every type), timestamped .bak on the volume
+// BEFORE any mutation (size verified > 0), data-preserving rebuild with
+// named-index recreation, exact row-count reconcile
+// (activity_events/users/alerts), PRAGMA integrity_check +
+// foreign_key_check pre/post, explicit BEGIN/ROLLBACK 'steps' insert proof
+// with zero residue, and restore-from-.bak on ANY failure with the service
+// still booting (fail-open: old schema keeps serving; CRITICAL logged to
+// stdout).
+function runStepsActivityEventsMigration(
+  database: betterSqlite3.Database,
+  databasePath: string
+): betterSqlite3.Database {
+  const B = 'STEPS:';
+  const one = (sql: string): any => database.prepare(sql).get();
+  const all = (sql: string): any[] => database.prepare(sql).all();
+  const countOf = (table: string): number =>
+    (all(`SELECT COUNT(*) AS c FROM ${table}`)[0]?.c ?? -1) as number;
+  const tableExists = (name: string): boolean =>
+    one(`SELECT 1 AS s FROM sqlite_master WHERE type='table' AND name='${name}'`) !== undefined;
+
+  // Set only once the pre-mutation guards pass, BEFORE any db write.
+  let bakPath: string | null = null;
+  let abortReason = '';
+
+  // Restore-from-.bak: the only safe sequence with an open handle is
+  // close -> remove sidecar files -> copy the backup back -> reopen. The
+  // caller must return the reopened handle so the rest of boot binds to it.
+  const restoreAndReopen = (detail: string): betterSqlite3.Database => {
+    try {
+      database.close();
+    } catch (error) {
+      console.error(`${B}CRITICAL close-before-restore failed: ${(error as Error).message}`);
+      return database;
+    }
+    for (const side of ['-wal', '-shm', '-journal']) {
+      try { if (existsSync(databasePath + side)) unlinkSync(databasePath + side); } catch { /* best effort */ }
+    }
+    try {
+      if (bakPath) {
+        copyFileSync(bakPath, databasePath);
+        console.log(`${B}RESTORED from=${bakPath} (${detail})`);
+      }
+    } catch (error) {
+      console.error(`${B}CRITICAL restore-copy failed: ${(error as Error).message}`);
+    }
+    console.log(`${B}STATUS mode=aborted reason="${abortReason}"`);
+    return new Database(databasePath);
+  };
+
+  try {
+    // (i) idempotent content guard: fresh volume -> nothing to migrate;
+    // CHECK already lists every type -> zero writes, no backup.
+    const tableRow = one("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'activity_events'") as { sql?: string } | undefined;
+    if (!tableRow || !tableRow.sql) {
+      console.log(`${B}SKIP activity_events absent on this volume (fresh db; boot schema creates it with the full type list)`);
+      return database;
+    }
+    const tableSql: string = tableRow.sql;
+    const requiredTypeTokens = ["'motion'", "'location'", "'screen'", "'charging'", "'checkin'", "'fall'", "'no_movement'", "'emergency'", "'sos_alert'", "'steps'"];
+    const missingTokens = requiredTypeTokens.filter(token => !tableSql.includes(token));
+    if (missingTokens.length === 0) {
+      console.log(`${B}SKIPPED_ALREADY_CORRECT (STEPS: skipped_already_correct - CHECK already lists every type; zero writes, no backup)`);
+      return database;
+    }
+    console.log(`${B}MIGRATE_NEEDED missing_type_tokens=${missingTokens.join(',')}`);
+
+    // Read-only recon: reconcile baselines, index recreation plan, guards.
+    const integrityPre = (one('PRAGMA integrity_check') as { integrity_check?: string }).integrity_check;
+    const fkViolPre = all('PRAGMA foreign_key_check');
+    const fkRow = one('PRAGMA foreign_keys') as { foreign_keys?: number };
+    const fkBefore = fkRow?.foreign_keys === 1;
+    const eventIndexes = all("SELECT name, sql FROM sqlite_master WHERE type='index' AND tbl_name='activity_events' AND name NOT LIKE 'sqlite_autoindex%'") as { name: string; sql: string | null }[];
+    const aeCountPre = countOf('activity_events');
+    const aeDistPre = JSON.stringify(all('SELECT type, COUNT(*) AS c FROM activity_events GROUP BY type ORDER BY type'));
+    const usersPre = tableExists('users') ? countOf('users') : -1;
+    const alertsPre = tableExists('alerts') ? countOf('alerts') : -1;
+    const liveCols = (all('PRAGMA table_info(activity_events)') as { name: string }[]).map(c => c.name);
+
+    // (ii) hard guards BEFORE any mutation: db untouched on failure, so no
+    // backup/restore involved; the service continues on the old schema.
+    if (integrityPre !== 'ok') {
+      abortReason = `integrity_pre:${integrityPre}`;
+      console.error(`${B}CRITICAL STEPS:ABORT integrity_check=${integrityPre} pre-migration; continuing on old schema`);
+      console.log(`${B}STATUS mode=aborted reason="${abortReason}"`);
+      return database;
+    }
+    if (usersPre === -1) {
+      abortReason = 'users_table_missing';
+      console.error(`${B}CRITICAL STEPS:ABORT users table missing; continuing on old schema`);
+      console.log(`${B}STATUS mode=aborted reason="${abortReason}"`);
+      return database;
+    }
+    const missingCols = (['id', 'user_id', 'type', 'timestamp', 'value', 'created_at'])
+      .filter(c => !liveCols.includes(c));
+    if (missingCols.length > 0) {
+      abortReason = `missing_columns:${missingCols.join(',')}`;
+      console.error(`${B}CRITICAL STEPS:ABORT activity_events missing columns ${missingCols.join(', ')}; continuing on old schema`);
+      console.log(`${B}STATUS mode=aborted reason="${abortReason}"`);
+      return database;
+    }
+
+    // (ii) timestamped .bak ON THE SAME VOLUME (same directory as the db),
+    // size verified > 0 BEFORE any mutation; WAL sidecars copied too.
+    const utcStamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14) + 'Z';
+    bakPath = `${databasePath}.bak-steps-${utcStamp}`;
+    copyFileSync(databasePath, bakPath);
+    for (const side of ['-wal', '-shm', '-journal']) {
+      if (existsSync(databasePath + side)) copyFileSync(databasePath + side, bakPath + side);
+    }
+    const bakSize = statSync(bakPath).size;
+    console.log(`${B}BACKUP ${bakPath} size=${bakSize}`);
+    if (bakSize <= 0) {
+      abortReason = 'backup_empty';
+      console.error(`${B}CRITICAL STEPS:ABORT backup empty; continuing on old schema`);
+      console.log(`${B}STATUS mode=aborted reason="${abortReason}"`);
+      return database;
+    }
+
+    // (iii) data-preserving rebuild: corrected CHECK listing the full type
+    // vocabulary, all six columns copied, named indexes recreated verbatim;
+    // any statement failure rolls the whole transaction back and the .bak
+    // comes back.
+    const indexSqls = eventIndexes.map(i => i.sql).filter((s): s is string => typeof s === 'string');
+    const rebuildStatements = [
+      'PRAGMA foreign_keys = OFF;',
+      'BEGIN;',
+      'DROP TABLE IF EXISTS activity_events_migrated;',
+      `CREATE TABLE activity_events_migrated (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        type TEXT NOT NULL CHECK(type IN ('motion', 'location', 'screen', 'charging', 'checkin', 'fall', 'no_movement', 'emergency', 'sos_alert', 'steps')),
+        timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
+        value TEXT,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY (user_id) REFERENCES users(id)
+      );`,
+      'INSERT INTO activity_events_migrated (id, user_id, type, timestamp, value, created_at)',
+      '  SELECT id, user_id, type, timestamp, value, created_at FROM activity_events;',
+      'DROP TABLE activity_events;',
+      'ALTER TABLE activity_events_migrated RENAME TO activity_events;',
+      ...indexSqls.map(sql => (sql.endsWith(';') ? sql : sql + ';')),
+      'COMMIT;'
+    ].join('\n');
+    try {
+      database.exec(rebuildStatements);
+      console.log(`${B}MIGRATE_APPLIED rows=${aeCountPre} indexes_recreated=${indexSqls.length}/${eventIndexes.length}`);
+    } catch (error) {
+      abortReason = `rebuild:${(error as Error).message}`;
+      try { database.exec('ROLLBACK'); } catch { /* tx may have auto-rolled-back */ }
+      database.pragma(fkBefore ? 'foreign_keys = ON' : 'foreign_keys = OFF');
+      console.error(`${B}CRITICAL STEPS:ABORT rebuild failed: ${(error as Error).message}; restoring backup`);
+      return restoreAndReopen(abortReason);
+    }
+    database.pragma(fkBefore ? 'foreign_keys = ON' : 'foreign_keys = OFF');
+
+    // (iv) reconcile + integrity/fk checks; on ANY mismatch restore from .bak
+    // and keep serving on the old schema.
+    const aeCountPost = countOf('activity_events');
+    const aeDistPost = JSON.stringify(all('SELECT type, COUNT(*) AS c FROM activity_events GROUP BY type ORDER BY type'));
+    const usersPost = tableExists('users') ? countOf('users') : -1;
+    const alertsPost = tableExists('alerts') ? countOf('alerts') : -1;
+    const integrityPost = (one('PRAGMA integrity_check') as { integrity_check?: string }).integrity_check;
+    const fkViolPost = all('PRAGMA foreign_key_check');
+    const aeSqlPost = (one("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'activity_events'") as { sql?: string } | undefined)?.sql ?? '';
+    const eventIndexNamesPost = all("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='activity_events' AND name NOT LIKE 'sqlite_autoindex%'").map(r => r.name);
+    const checkFull = requiredTypeTokens.every(token => aeSqlPost.includes(token));
+    const rowcountsReconcile = aeCountPost === aeCountPre && aeDistPost === aeDistPre
+      && usersPost === usersPre && alertsPost === alertsPre;
+    const structuralOk = integrityPost === 'ok'
+      && fkViolPost.length === fkViolPre.length
+      && checkFull
+      && eventIndexNamesPost.length === eventIndexes.length;
+    console.log(`${B}VERIFY rowcounts activity_events=${aeCountPre}->${aeCountPost} users=${usersPre}->${usersPost} alerts=${alertsPre}->${alertsPost} reconcile=${rowcountsReconcile ? 'exact' : 'MISMATCH'} integrity=${integrityPost} fkViol=${fkViolPost.length}(was ${fkViolPre.length}) indexes=${eventIndexes.length}->${eventIndexNamesPost.length} check_contains_full_type_list=${checkFull}`);
+    if (!rowcountsReconcile || !structuralOk) {
+      abortReason = rowcountsReconcile ? 'verify_structural' : 'rowcount';
+      if (!rowcountsReconcile) {
+        console.error(`${B}CRITICAL STEPS:ABORT rowcount mismatch; restoring backup`);
+      } else {
+        console.error(`${B}CRITICAL STEPS:ABORT verify failed (structural checks); restoring backup`);
+      }
+      return restoreAndReopen(abortReason);
+    }
+
+    // (v) 'steps' insert-acceptance proof: explicit BEGIN/ROLLBACK, zero
+    // test rows left; foreign_keys suspended only for the proof so a
+    // synthetic user id works when users is empty.
+    const proofUser = (one('SELECT id AS id FROM users LIMIT 1') as { id?: string })?.id ?? 'steps-proof-synthetic';
+    const proofId = `steps-proof-${Date.now().toString(36)}`;
+    let proofInsertError = '';
+    let proofCountAfterInsert = -1;
+    try {
+      database.pragma('foreign_keys = OFF');
+      database.exec('BEGIN');
+      database.prepare("INSERT INTO activity_events (id, user_id, type, timestamp, value, created_at) VALUES (?, ?, 'steps', ?, '{\"stepChange\":1,\"proof\":true}', ?)")
+        .run(proofId, proofUser, '2026-01-01 00:00:00', '2026-01-01 00:00:00');
+      proofCountAfterInsert = countOf('activity_events');
+    } catch (error) {
+      proofInsertError = (error as Error).message;
+    } finally {
+      try { database.exec('ROLLBACK'); } catch { /* proof tx may have died with the error */ }
+      database.pragma(fkBefore ? 'foreign_keys = ON' : 'foreign_keys = OFF');
+    }
+    const proofResidue = countOf('activity_events');
+    const proofOk = proofInsertError === '' && proofCountAfterInsert === aeCountPre + 1 && proofResidue === aeCountPre;
+    if (proofOk) {
+      const integrityPostProof = (one('PRAGMA integrity_check') as { integrity_check?: string }).integrity_check;
+      const fkViolPostProof = all('PRAGMA foreign_key_check');
+      const postProofOk = integrityPostProof === 'ok' && fkViolPostProof.length === fkViolPre.length;
+      console.log(`${B}PROOF_OK steps_insert_accepted=true rolled_back=true test_rows_remaining=0 integrity=${integrityPostProof} fkViol=${fkViolPostProof.length}`);
+      if (!postProofOk) {
+        abortReason = `post_proof:integrity=${integrityPostProof}:fkViol=${fkViolPostProof.length}`;
+        console.error(`${B}CRITICAL STEPS:ABORT post-proof checks failed; restoring backup`);
+        return restoreAndReopen(abortReason);
+      }
+    } else {
+      abortReason = `proof:${proofInsertError || `after=${proofCountAfterInsert} residue=${proofResidue}`}`;
+      console.error(`${B}CRITICAL STEPS:ABORT proof failed (${abortReason}); restoring backup`);
+      return restoreAndReopen(abortReason);
+    }
+
+    console.log(`${B}DONE_OK mode=applied backup=${bakPath} rows=${aeCountPre} abort_reason=none`);
+    return database;
+  } catch (error) {
+    try { database.exec('ROLLBACK'); } catch { /* not in a transaction */ }
+    if (bakPath === null) {
+      abortReason = `unexpected_pre_backup:${(error as Error).message}`;
+      console.error(`${B}CRITICAL STEPS:ABORT unexpected: ${(error as Error).message}; continuing without migration`);
+      console.log(`${B}STATUS mode=aborted reason="${abortReason}"`);
+      return database;
+    }
+    abortReason = `unexpected_post_backup:${(error as Error).message}`;
+    console.error(`${B}CRITICAL STEPS:ABORT unexpected: ${(error as Error).message}; restoring backup`);
+    return restoreAndReopen(abortReason);
+  }
+}
+
+// train-bob-hb-train1-001 (D-c): guarded startup migration for subscriptions.
+// One subscription row per user: de-dupe duplicates first (keep the row that
+// is active or trialing when one exists, else the most recently updated; log
+// every removal), then create the UNIQUE(user_id) index guarded so it no-ops
+// when already present. Fully transactional — on any verify mismatch the
+// transaction rolls back and the service keeps booting on the unchanged
+// schema. The users table is never touched (counts verified before/after).
+function runTrain001SubscriptionsDeDupe(
+  database: betterSqlite3.Database
+): betterSqlite3.Database {
+  const B = 'SUBSC:';
+  const one = (sql: string): any => database.prepare(sql).get();
+  const all = (sql: string): any[] => database.prepare(sql).all();
+  const countOf = (table: string): number =>
+    (all(`SELECT COUNT(*) AS c FROM ${table}`)[0]?.c ?? -1) as number;
+
+  const uniqueUserIndexPresent = (): boolean => {
+    const indexes = all('PRAGMA index_list(subscriptions)') as { name?: string; unique?: number }[];
+    for (const idx of indexes) {
+      if (!idx?.name || idx.unique !== 1) continue;
+      const cols = (all(`PRAGMA index_info('${idx.name.replace(/'/g, '')}')`) as { name?: string }[])
+        .map(c => c.name)
+        .filter((n): n is string => typeof n === 'string');
+      if (cols.length === 1 && cols[0] === 'user_id') return true;
+    }
+    return false;
+  };
+
+  try {
+    const tableRow = one("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'subscriptions'") as { sql?: string } | undefined;
+    if (!tableRow || !tableRow.sql) {
+      console.log(`${B}SKIP subscriptions absent on this volume (fresh db; boot schema creates it with the unique index)`);
+      return database;
+    }
+    if (uniqueUserIndexPresent()) {
+      console.log(`${B}SKIPPED_ALREADY_CORRECT (SUBSC: skipped_already_correct - unique index on user_id already present; zero writes)`);
+      return database;
+    }
+
+    const rowsBefore = countOf('subscriptions');
+    const usersBefore = tableExistsSafe(database) ? countOf('users') : -1;
+    const dupes = all('SELECT user_id, COUNT(*) AS c FROM subscriptions GROUP BY user_id HAVING c > 1') as { user_id: string; c: number }[];
+
+    if (dupes.length === 0) {
+      database.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_subscriptions_user_unique ON subscriptions(user_id);');
+      console.log(`${B}DONE_OK mode=index_only dupes=0 rows=${rowsBefore} users=${usersBefore} abort_reason=none`);
+      return database;
+    }
+
+    // De-dupe + index creation inside one transaction; verify matches BEFORE
+    // commit, so any mismatch rolls back to the pristine schema.
+    const keeperStmt = database.prepare(`SELECT id FROM subscriptions WHERE user_id = ? ORDER BY (status IN ('active', 'trialing')) DESC, updated_at DESC, created_at DESC, rowid DESC LIMIT 1`);
+    const listRemoveStmt = database.prepare(`SELECT id FROM subscriptions WHERE user_id = ? AND id <> ?`);
+    const deleteStmt = database.prepare(`DELETE FROM subscriptions WHERE user_id = ? AND id <> ?`);
+    const removed: string[] = [];
+    let rowsAfter = -1;
+    let usersAfter = -1;
+    try {
+      database.exec('BEGIN;');
+      for (const dupe of dupes) {
+        const keeper = keeperStmt.get(dupe.user_id) as { id?: string } | undefined;
+        if (!keeper?.id) continue;
+        const doomedRows = listRemoveStmt.all(dupe.user_id, keeper.id) as { id: string }[];
+        deleteStmt.run(dupe.user_id, keeper.id);
+        removed.push(...doomedRows.map(r => r.id));
+      }
+      database.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_subscriptions_user_unique ON subscriptions(user_id);');
+
+      // Verify inside the open transaction BEFORE commit.
+      rowsAfter = countOf('subscriptions');
+      usersAfter = tableExistsSafe(database) ? countOf('users') : -1;
+      const dupesPost = all('SELECT user_id, COUNT(*) AS c FROM subscriptions GROUP BY user_id HAVING c > 1');
+      const reconcile = rowsAfter === rowsBefore - removed.length
+        && dupesPost.length === 0
+        && usersAfter === usersBefore;
+      if (!reconcile) {
+        throw new Error(`verify mismatch rows=${rowsBefore}->${rowsAfter} expected=${rowsBefore - removed.length} dupesPost=${dupesPost.length} users=${usersBefore}->${usersAfter}`);
+      }
+      database.exec('COMMIT;');
+      console.log(`${B}VERIFY de_dupe users_with_dupes=${dupes.length} rows_removed=${removed.length} ids=${removed.slice(0, 10).join(',')}${removed.length > 10 ? ',…' : ''} rows=${rowsBefore}->${rowsAfter} users=${usersBefore}->${usersAfter} reconcile=exact unique_index=created`);
+    } catch (verifyError) {
+      try { database.exec('ROLLBACK'); } catch { /* may have auto-rolled-back */ }
+      console.error(`${B}CRITICAL SUBSC:ABORT de-dupe/index failed: ${(verifyError as Error).message}; transaction rolled back, continuing on old schema`);
+      console.log(`${B}STATUS mode=aborted reason="dedupe_or_verify:${(verifyError as Error).message}"`);
+      return database;
+    }
+
+    // Uniqueness proof: a duplicate insert for the same user_id must now be
+    // rejected by the index; explicit BEGIN/ROLLBACK, zero residue.
+    let proofRejected = false;
+    let proofErr = '';
+    try {
+      database.exec('BEGIN;');
+      database.prepare(`INSERT INTO subscriptions (id, user_id, tier, status) VALUES (?, ?, 'free', 'trialing')`)
+        .run(`subsc-proof-${Date.now().toString(36)}`, dupes[0].user_id);
+      try { database.exec('ROLLBACK'); } catch { /* noop */ }
+      console.log(`${B}PROOF_FAIL duplicate_insert accepted (unique index not enforcing)`);
+    } catch (proofError) {
+      proofRejected = true;
+      proofErr = (proofError as Error).message;
+      try { database.exec('ROLLBACK'); } catch { /* proof tx died with the error */ }
+    }
+    if (proofRejected) {
+      console.log(`${B}PROOF_OK duplicate_insert_rejected=true rolled_back=true test_rows_remaining=0 error="${proofErr.slice(0, 80)}"`);
+    }
+
+    console.log(`${B}DONE_OK mode=dedupe_and_index dupes=${dupes.length} removed=${removed.length} rows=${rowsBefore}->${rowsAfter} users=${usersBefore}->${usersAfter} abort_reason=none`);
+    return database;
+  } catch (error) {
+    try { database.exec('ROLLBACK'); } catch { /* not in a transaction */ }
+    console.error(`${B}CRITICAL SUBSC:ABORT unexpected: ${(error as Error).message}; continuing without migration`);
+    console.log(`${B}STATUS mode=aborted reason="unexpected:${(error as Error).message}"`);
+    return database;
+  }
+}
+
+// Helper: users may be absent on fresh volumes; the de-dupe path only uses
+// their count to prove no user rows were touched.
+function tableExistsSafe(database: betterSqlite3.Database): boolean {
+  const row = database.prepare(`SELECT 1 AS s FROM sqlite_master WHERE type='table' AND name='users'`).get() as { s?: number } | undefined;
+  return row !== undefined;
+}
+
 logger.info('Database initialized', { path: dbPath });
 let db = new Database(dbPath);
 runSchemaMigrations(db);
@@ -421,6 +786,11 @@ runSchemaMigrations(db);
 // `db` in case a restore path reopened the connection (every later use reads
 // this binding, so route module injections below stay correct).
 db = runBe002ActivityEventsMigration(db, dbPath);
+// train-bob-hb-train1-001: F2 widen activity_events.type CHECK (adds 'steps';
+// covers volumes still missing 'fall' too) + D-c subscriptions de-dupe and
+// guarded UNIQUE(user_id). Both run during DB init, BEFORE routes bind.
+db = runStepsActivityEventsMigration(db, dbPath);
+db = runTrain001SubscriptionsDeDupe(db);
 
 // Inject DB into medications service
 setMedsDb(db);
@@ -429,6 +799,13 @@ initMedicationTables();
 // Inject DB into route modules for connection-scoped access checks
 setMedicationsRouteDb(db);
 setVisitsRouteDb(db);
+
+// Inject shared db into the weekly reports service (train-bob-hb-train1-001
+// F3): the service used to open its own relative-path './wellness.db'
+// connection at module load — the wrong file on the deployed volume — so
+// every weekly report route 500'd on 'no such table' errors. setReportsDb
+// wires the shared handle and creates weekly_reports.
+setReportsDb(db);
 
 // Initialize database schema
 db.exec(`
@@ -466,7 +843,7 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS activity_events (
     id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL,
-    type TEXT NOT NULL CHECK(type IN ('motion', 'location', 'screen', 'charging', 'checkin', 'fall', 'no_movement', 'emergency', 'sos_alert')),
+    type TEXT NOT NULL CHECK(type IN ('motion', 'location', 'screen', 'charging', 'checkin', 'fall', 'no_movement', 'emergency', 'sos_alert', 'steps')),
     timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
     value TEXT,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
@@ -587,6 +964,7 @@ db.exec(`
 
   CREATE INDEX IF NOT EXISTS idx_subscriptions_user ON subscriptions(user_id);
   CREATE INDEX IF NOT EXISTS idx_subscriptions_status ON subscriptions(status);
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_subscriptions_user_unique ON subscriptions(user_id);
   CREATE INDEX IF NOT EXISTS idx_checkout_sessions_user ON checkout_sessions(user_id);
 `);
 
@@ -763,8 +1141,8 @@ app.use('/api/v1/wellness', wellnessRouter(db));
 // Medication routes
 app.use('/api/v1/medications', medicationsRouter);
 
-// Weekly reports routes
-app.use('/api/v1/reports', reportsRouter);
+// Weekly reports routes (factory receives the shared db — F3 wiring)
+app.use('/api/v1/reports', reportsRouter(db));
 
 // Doctor visits routes
 app.use('/api/v1/visits', visitsRouter);
@@ -835,6 +1213,57 @@ app.post('/api/v1/activity', authMiddleware, (req: AuthRequest, res) => {
     res.status(201).json({ id, userId, type, timestamp: new Date().toISOString() });
   } catch (error) {
     res.status(500).json({ error: 'Failed to record activity' });
+  }
+});
+
+// train-bob-hb-train1-001 (F2): POST /api/v1/activity/batch — the mobile app
+// flushes buffered passive-tracking events here (PassiveTrackingService).
+// Batch semantics (mirroring routes/activity.ts /batch): client timestamps
+// are preserved per event and values are stored verbatim, without per-event
+// wellness emit/score spam. All-or-nothing: an invalid item rejects the whole
+// batch so the app retains its buffer; inserts commit atomically. The
+// widened CHECK accepts the full vocabulary incl. 'steps' (value frame
+// {"steps", "stepChange"} summed by the activity summary consumers).
+app.post('/api/v1/activity/batch', authMiddleware, (req: AuthRequest, res) => {
+  const userId = req.user!.id;
+  const { activities } = req.body || {};
+
+  if (!activities || !Array.isArray(activities) || activities.length === 0) {
+    return res.status(400).json({ error: 'Invalid activities array' });
+  }
+
+  for (const activity of activities) {
+    if (!activity || !activity.type) {
+      return res.status(400).json({ error: 'Invalid activity item: missing type' });
+    }
+  }
+
+  try {
+    const insertStmt = db.prepare(
+      'INSERT INTO activity_events (id, user_id, type, timestamp, value, created_at) VALUES (?, ?, ?, ?, ?, ?)'
+    );
+    let inserted = 0;
+    const now = new Date().toISOString();
+    const idSalt = Date.now();
+    // Atomic all-or-nothing batch insert.
+    db.exec('BEGIN;');
+    try {
+      for (const activity of activities) {
+        const id = `${userId}-${idSalt}-${Math.random().toString(36).substr(2, 9)}-${inserted}`;
+        const timestamp = activity.timestamp || now;
+        insertStmt.run(id, userId, activity.type, timestamp, JSON.stringify(activity.value ?? null), now);
+        inserted++;
+      }
+      db.exec('COMMIT;');
+    } catch (insertError) {
+      try { db.exec('ROLLBACK;'); } catch { /* tx may have auto-rolled-back */ }
+      throw insertError;
+    }
+    logger.info(`User ${userId} uploaded ${inserted} activity events (batch)`);
+    return res.status(201).json({ count: inserted });
+  } catch (error) {
+    logger.error('Batch activity record failed:', error);
+    return res.status(500).json({ error: 'Failed to record batch activity' });
   }
 });
 

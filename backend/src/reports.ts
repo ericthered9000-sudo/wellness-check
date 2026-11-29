@@ -3,13 +3,46 @@
  * Generates and stores weekly summary reports
  */
 
-import Database from 'better-sqlite3';
+import * as betterSqlite3 from 'better-sqlite3';
+import { logger } from './utils/logger';
 
-const db = new Database('./wellness.db');
+// Shared db — injected by index.ts BEFORE any route serves a request. The
+// service must never open its own connection: a module-load
+// `new Database('./wellness.db')` resolves against the process cwd, which on
+// the deployed volume is not the service database (weekly report routes 500).
+let sharedDb: betterSqlite3.Database | null = null;
+
+export function setReportsDb(database: betterSqlite3.Database): void {
+  sharedDb = database;
+  initReportsTable();
+}
+
+function requireDb(): betterSqlite3.Database {
+  if (!sharedDb) {
+    throw new Error('Reports database not wired — setReportsDb must run before serving reports');
+  }
+  return sharedDb;
+}
+
+// Health tables are optional on deployed volumes: their creation lives in
+// src/schema-health.sql, which is not wired to startup. When a table is
+// absent, report generation degrades to zero-valued metrics instead of
+// throwing and turning every weekly report request into a 500.
+function tableMissing(name: string): boolean {
+  if (!sharedDb) return true;
+  const row = sharedDb
+    .prepare(`SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = ?`)
+    .get(name) as { present?: number } | undefined;
+  return !row;
+}
 
 // Initialize weekly reports table
 export function initReportsTable(): void {
-  db.exec(`
+  if (!sharedDb) {
+    logger.warn('initReportsTable skipped: reports db not wired yet');
+    return;
+  }
+  sharedDb.exec(`
     CREATE TABLE IF NOT EXISTS weekly_reports (
       id TEXT PRIMARY KEY,
       senior_id TEXT NOT NULL,
@@ -49,6 +82,7 @@ export interface WeeklyReport {
  * Generate a weekly report for a senior
  */
 export function generateWeeklyReport(seniorId: string, weekStart?: string): WeeklyReport {
+  const database = requireDb();
   const now = new Date();
   const startDate = weekStart ? new Date(weekStart) : getMonday(now);
   const endDate = new Date(startDate);
@@ -95,7 +129,7 @@ export function generateWeeklyReport(seniorId: string, weekStart?: string): Week
   const id = `report-${seniorId}-${weekStartStr}`;
   
   // Store report
-  const stmt = db.prepare(`
+  const stmt = database.prepare(`
     INSERT OR REPLACE INTO weekly_reports (id, senior_id, week_start, week_end, avg_wellness_score, steps_avg, heart_rate_avg, sleep_avg, medication_adherence, insights, created_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
@@ -133,7 +167,8 @@ export function generateWeeklyReport(seniorId: string, weekStart?: string): Week
  * Get weekly report by senior ID and week start date
  */
 export function getWeeklyReport(seniorId: string, weekStart: string): WeeklyReport | null {
-  const stmt = db.prepare(`
+  const database = requireDb();
+  const stmt = database.prepare(`
     SELECT * FROM weekly_reports 
     WHERE senior_id = ? AND week_start = ?
   `);
@@ -164,10 +199,11 @@ export function getWeeklyReport(seniorId: string, weekStart: string): WeeklyRepo
  * Get all weekly reports for a senior (last 8 weeks)
  */
 export function getWeeklyReports(seniorId: string, weeks: number = 8): WeeklyReport[] {
+  const database = requireDb();
   const cutoffDate = new Date();
   cutoffDate.setDate(cutoffDate.getDate() - (weeks * 7));
   
-  const stmt = db.prepare(`
+  const stmt = database.prepare(`
     SELECT * FROM weekly_reports 
     WHERE senior_id = ? AND week_start >= ?
     ORDER BY week_start DESC
@@ -202,39 +238,46 @@ function getMonday(d: Date): Date {
 }
 
 function getWellnessScores(seniorId: string, startDate: string, endDate: string): { score: number }[] {
-  const stmt = db.prepare(`
+  if (tableMissing('wellness_scores')) return [];
+  return requireDb().prepare(`
     SELECT score FROM wellness_scores 
     WHERE senior_id = ? AND date >= ? AND date <= ?
-  `);
-  return stmt.all(seniorId, startDate, endDate) as any[];
+  `).all(seniorId, startDate, endDate) as any[];
 }
 
 function getStepSummaries(seniorId: string, startDate: string, endDate: string): { steps: number }[] {
-  const stmt = db.prepare(`
+  if (tableMissing('step_summaries')) return [];
+  return requireDb().prepare(`
     SELECT steps FROM step_summaries 
     WHERE user_id = ? AND date >= ? AND date <= ?
-  `);
-  return stmt.all(seniorId, startDate, endDate) as any[];
+  `).all(seniorId, startDate, endDate) as any[];
 }
 
 function getHeartRateReadings(seniorId: string, startDate: string, endDate: string): { bpm: number }[] {
-  const stmt = db.prepare(`
+  if (tableMissing('heart_rate_readings')) return [];
+  return requireDb().prepare(`
     SELECT bpm FROM heart_rate_readings 
     WHERE user_id = ? AND recorded_at >= ? AND recorded_at <= ?
-  `);
-  return stmt.all(seniorId, startDate, endDate) as any[];
+  `).all(seniorId, startDate, endDate) as any[];
 }
 
 function getSleepData(seniorId: string, startDate: string, endDate: string): { duration_minutes: number }[] {
-  const stmt = db.prepare(`
+  if (tableMissing('sleep_sessions')) return [];
+  return requireDb().prepare(`
     SELECT duration_minutes FROM sleep_sessions 
     WHERE user_id = ? AND start_time >= ? AND end_time <= ?
-  `);
-  return stmt.all(seniorId, startDate, endDate) as any[];
+  `).all(seniorId, startDate, endDate) as any[];
 }
 
 function getMedicationAdherence(seniorId: string, days: number): { overall: number; byMedication: any[] } {
-  const medicationsStmt = db.prepare(`
+  // Medications are stored in startup-wired tables, but degrade consistently
+  // when either side is absent (matches the "no scheduled doses" semantics:
+  // overall defaults to 100 with nothing to miss).
+  if (tableMissing('medications') || tableMissing('medication_logs')) {
+    return { overall: 100, byMedication: [] };
+  }
+  const database = requireDb();
+  const medicationsStmt = database.prepare(`
     SELECT * FROM medications WHERE user_id = ? AND active = 1
   `);
   const medications = medicationsStmt.all(seniorId) as any[];
@@ -251,7 +294,7 @@ function getMedicationAdherence(seniorId: string, days: number): { overall: numb
     const startDate = new Date();
     startDate.setDate(startDate.getDate() - days);
     
-    const logsStmt = db.prepare(`
+    const logsStmt = database.prepare(`
       SELECT COUNT(*) as count FROM medication_logs 
       WHERE medication_id = ? AND taken_at >= ? AND status = 'taken'
     `);
@@ -323,6 +366,3 @@ function generateInsights(data: {
   
   return insights.join(' ');
 }
-
-// Initialize on module load
-initReportsTable();
