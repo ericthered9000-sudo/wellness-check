@@ -17,6 +17,7 @@ import visitsRouter from './routes/visits';
 import wellnessRouter from './routes/wellness';
 import activityRoutes from './routes/activity';
 import alertsRoutes from './routes/alerts';
+import { pushAlertToFamilyDevices, FCM_PUSH_EVENT_TYPES } from './fcm';
 import { initVisits } from './visits';
 import { setDb as setMedsDb, initMedicationTables } from './medications';
 import { setMedicationsRouteDb } from './routes/medications';
@@ -915,6 +916,18 @@ db.exec(`
     FOREIGN KEY (user_id) REFERENCES users(id)
   );
 
+  -- bob-hb-fcm-001: FCM device tokens registered by the Android app.
+  -- fcm_token has UNIQUE so re-registration upserts instead of duplicating rows.
+  CREATE TABLE IF NOT EXISTS device_tokens (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    fcm_token TEXT NOT NULL UNIQUE,
+    platform TEXT NOT NULL DEFAULT 'android',
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME,
+    FOREIGN KEY (user_id) REFERENCES users(id)
+  );
+
   CREATE TABLE IF NOT EXISTS weekly_reports (
     id TEXT PRIMARY KEY,
     senior_id TEXT NOT NULL,
@@ -1249,6 +1262,13 @@ app.post('/api/v1/activity', authMiddleware, (req: AuthRequest, res) => {
       });
     });
 
+    // bob-hb-fcm-001: FCM push to family devices for SOS/pattern alerts
+    // (sos_alert / emergency via this route; fall / no_movement via the alerts
+    // router). Fire-and-forget: a push failure must never fail the write.
+    if (FCM_PUSH_EVENT_TYPES.has(type)) {
+      void pushAlertToFamilyDevices(db, userId, type, value);
+    }
+
     res.status(201).json({ id, userId, type, timestamp: new Date().toISOString() });
   } catch (error) {
     res.status(500).json({ error: 'Failed to record activity' });
@@ -1454,7 +1474,13 @@ app.post('/api/activity', authMiddleware, (req: AuthRequest, res) => {
         data: newActivity
       });
     });
-    
+
+    // bob-hb-fcm-001: legacy /api/activity alias — same FCM push hook as the
+    // v1 route so older app builds posting here still trigger family pushes.
+    if (FCM_PUSH_EVENT_TYPES.has(type)) {
+      void pushAlertToFamilyDevices(db, userId, type, value);
+    }
+
     res.status(201).json({ id, userId, type, timestamp: new Date().toISOString() });
   } catch (error) {
     res.status(500).json({ error: 'Failed to record activity' });
@@ -1862,6 +1888,48 @@ app.post('/api/notifications/register', authMiddleware, (req: AuthRequest, res) 
       return res.status(409).json({ error: 'Subscription already exists' });
     }
     res.status(500).json({ error: 'Failed to register subscription' });
+  }
+});
+
+// bob-hb-fcm-001: FCM device-token registration. The Android app (expo-
+// notifications getDevicePushTokenAsync) posts its FCM token here after login.
+// Upsert on fcm_token (UNIQUE) so re-registration refreshes ownership; tokens
+// are opaque to this route beyond length/format sanity. Token values are
+// treated as credentials: never logged, never echoed in responses.
+app.post('/api/v1/device-tokens', authMiddleware, (req: AuthRequest, res) => {
+  const userId = req.user!.id;
+  const { fcm_token, platform } = req.body ?? {};
+
+  if (!fcm_token || typeof fcm_token !== 'string') {
+    return res.status(400).json({ error: 'Missing required field: fcm_token' });
+  }
+  if (fcm_token.length > 4096) {
+    return res.status(413).json({ error: 'fcm_token too long' });
+  }
+  const platformValue = typeof platform === 'string' && platform.trim() ? platform.trim() : 'android';
+
+  const existing = db
+    .prepare('SELECT id FROM device_tokens WHERE fcm_token = ?')
+    .get(fcm_token) as { id: string } | undefined;
+
+  try {
+    if (existing) {
+      // Same device re-registering (login on another account, token refresh):
+      // re-bind to the current user and touch updated_at.
+      db.prepare(
+        'UPDATE device_tokens SET user_id = ?, platform = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?'
+      ).run(userId, platformValue, existing.id);
+      return res.status(200).json({ success: true, id: existing.id });
+    }
+    // House-style id (mirrors the web-push register route) — no crypto import needed here.
+    const id = `fcm-${userId}-${Date.now()}`;
+    db.prepare(
+      'INSERT INTO device_tokens (id, user_id, fcm_token, platform, updated_at) VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)'
+    ).run(id, userId, fcm_token, platformValue);
+    return res.status(201).json({ success: true, id });
+  } catch (error) {
+    logger.error('Device token registration error', error);
+    return res.status(500).json({ error: 'Failed to register device token' });
   }
 });
 

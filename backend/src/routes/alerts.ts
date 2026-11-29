@@ -12,6 +12,7 @@ import { logger } from '../utils/logger.js';
 import { authMiddleware } from '../middleware/auth.js';
 import { sendSuccess, sendError } from '../utils/response.js';
 import { AuthRequest } from '../types/auth.js';
+import { pushAlertToFamilyDevices } from '../fcm.js';
 import * as betterSqlite3 from 'better-sqlite3';
 import { Server } from 'socket.io';
 
@@ -83,6 +84,9 @@ export default (db: betterSqlite3.Database, io: Server) => {
           data,
         });
       }
+
+      // bob-hb-fcm-001: FCM push alongside the WebSocket — same event both ways.
+      void pushAlertToFamilyDevices(db, userId, 'fall', data);
 
       logger.warn(`Fall alert for user ${userId}, confidence: ${confidence}`);
       return sendSuccess(res, { alertId: alertId.lastInsertRowid, notified: familyMembers.length });
@@ -157,6 +161,9 @@ export default (db: betterSqlite3.Database, io: Server) => {
           timestamp: timestamp || new Date().toISOString(),
         });
       }
+
+      // bob-hb-fcm-001: FCM push alongside the WebSocket — same event both ways.
+      void pushAlertToFamilyDevices(db, userId, 'no_movement', { hours });
 
       logger.info(`${level} no-movement alert for user ${userId}: ${hours.toFixed(1)} hours`);
       return sendSuccess(res, { alertId: alertId.lastInsertRowid, notified: familyMembers.length });

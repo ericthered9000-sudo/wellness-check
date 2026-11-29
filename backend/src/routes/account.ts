@@ -58,6 +58,9 @@ export default (db: betterSqlite3.Database) => {
       // 7. Delete push subscriptions
       db.prepare('DELETE FROM push_subscriptions WHERE user_id = ?').run(userId);
 
+      // 7b. Delete FCM device tokens (bob-hb-fcm-001)
+      db.prepare('DELETE FROM device_tokens WHERE user_id = ?').run(userId);
+
       // 8. Delete weekly reports
       db.prepare('DELETE FROM weekly_reports WHERE senior_id = ?').run(userId);
 
