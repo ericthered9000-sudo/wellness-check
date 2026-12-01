@@ -1040,6 +1040,27 @@ try {
   logger.debug('display_name column already exists');
 }
 
+// bob-hb-pwreset-001: self-service password reset storage. Additive +
+// idempotent table creation in the same style as the migration blocks above.
+// Raw reset tokens are never stored — only their sha256 hash; expires_at is
+// UTC and tokens are single-use with a 60-minute validity window.
+try {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS password_reset_tokens (
+      id TEXT PRIMARY KEY,
+      email TEXT NOT NULL,
+      token_hash TEXT UNIQUE NOT NULL,
+      expires_at DATETIME NOT NULL,
+      used INTEGER DEFAULT 0,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE INDEX IF NOT EXISTS idx_password_reset_tokens_email ON password_reset_tokens(email);
+  `);
+  logger.info('Migration: password_reset_tokens table verified');
+} catch (e) {
+  logger.warn('Migration: password_reset_tokens verification failed (may already exist)', { error: e });
+}
+
 // Migration: legacy alerts tables used `senior_id` and lacked rich columns.
 try {
   const alertsColumns = db.prepare(`PRAGMA table_info(alerts)`).all() as { name: string }[];

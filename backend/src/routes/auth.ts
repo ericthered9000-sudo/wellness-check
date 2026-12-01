@@ -6,6 +6,8 @@ import { generateToken, authMiddleware } from '../middleware/auth';
 import { authLimiter } from '../middleware/rateLimit';
 import { AuthRequest } from '../types/auth';
 import * as betterSqlite3 from 'better-sqlite3';
+import crypto from 'crypto';
+import nodemailer from 'nodemailer';
 
 const router = Router();
 
@@ -285,6 +287,163 @@ export default (db: betterSqlite3.Database) => {
       path: '/'
     });
     res.json({ success: true, message: 'Logged out successfully' });
+  });
+
+  // bob-hb-pwreset-001: self-service password reset (forgot + reset).
+  // Enumeration-safe: identical response shape whether or not the address
+  // belongs to an account. Tokens are single-use, valid 60 minutes, stored
+  // ONLY as sha256 hashes — raw tokens exist in the email, never in the DB.
+  const resetRequestSchema = z.object({
+    email: z.string().email('Please enter a valid email address'),
+  });
+  const resetConfirmSchema = z.object({
+    token: z.string().min(1, 'Reset code is required'),
+    new_password: passwordSchema,
+  });
+
+  // Mirror the register route's timing-normalizing hash work: when the real
+  // path does little or no hashing, burn the same bcrypt cost so response
+  // latency cannot reveal account existence.
+  const enumSafeTimingNormalize = async (): Promise<void> => {
+    await bcrypt.hash(crypto.randomBytes(24).toString('hex'), 12);
+  };
+
+  const mailConfigured = (): boolean =>
+    Boolean(
+      process.env.SMTP_HOST &&
+      process.env.SMTP_PORT &&
+      process.env.SMTP_USER &&
+      process.env.SMTP_PASS &&
+      process.env.MAIL_FROM &&
+      process.env.APP_PUBLIC_URL
+    );
+
+  const sha256Hex = (value: string): string =>
+    crypto.createHash('sha256').update(value).digest('hex');
+
+  // Ask for a reset: mail out a 60-minute single-use code.
+  router.post('/forgot', authLimiter, async (req: Request, res: Response) => {
+    try {
+      const validation = resetRequestSchema.safeParse(req.body);
+      if (!validation.success) {
+        return res.status(400).json({
+          success: false,
+          error: 'Invalid input',
+          details: validation.error.issues
+        });
+      }
+
+      const { email } = validation.data;
+      const user = db.prepare('SELECT id, email FROM users WHERE email = ?')
+        .get(email) as { id: string; email: string } | undefined;
+
+      if (user && mailConfigured()) {
+        const rawToken = crypto.randomBytes(32).toString('hex');
+        const expiresAt = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+        const id = `pwreset-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+        db.prepare(`
+          INSERT INTO password_reset_tokens (id, email, token_hash, expires_at, used, created_at)
+          VALUES (?, ?, ?, ?, 0, ?)
+        `).run(id, user.email, sha256Hex(rawToken), expiresAt, new Date().toISOString());
+
+        const mailTransport = nodemailer.createTransport({
+          host: process.env.SMTP_HOST as string,
+          port: Number(process.env.SMTP_PORT),
+          secure: Number(process.env.SMTP_PORT) === 465,
+          auth: {
+            user: process.env.SMTP_USER as string,
+            pass: process.env.SMTP_PASS as string,
+          },
+        });
+        // The client has no deep-link scheme yet (app.json carries no scheme),
+        // so the email carries BOTH the plain-text https link to the
+        // backend-hosted web form and the raw code for in-app paste entry.
+        const baseUrl = (process.env.APP_PUBLIC_URL || '').replace(/\/+$/, '');
+        const resetLink = `${baseUrl}/reset-password.html?token=${rawToken}`;
+        const mailBody =
+          'Someone requested a password reset for your HomeBeacon account. ' +
+          'If this was you, open this link to choose a new password (valid 60 minutes). ' +
+          'If you did not request this, ignore this email.\n\n' +
+          `${resetLink}\n\n` +
+          'Or, in the HomeBeacon app: tap "Forgot Password?", then "I have a reset code", ' +
+          'and paste this code:\n' +
+          rawToken;
+
+        await mailTransport.sendMail({
+          from: process.env.MAIL_FROM as string,
+          to: user.email,
+          subject: 'HomeBeacon password reset',
+          text: mailBody,
+        });
+        logger.info('Password reset email sent');
+      } else if (user) {
+        logger.warn('Password reset requested but mail is not configured; no reset email sent');
+        await enumSafeTimingNormalize();
+      } else {
+        await enumSafeTimingNormalize();
+      }
+
+      // Always the same response: no account-existence signal.
+      res.json({ ok: true });
+    } catch (error) {
+      logger.error('Password reset request error:', error);
+      // Never 500 this route: a uniform 200 keeps the enumeration guard intact.
+      res.json({ ok: true });
+    }
+  });
+
+  // Confirm a reset: swap the password on that account.
+  router.post('/reset', authLimiter, async (req: Request, res: Response) => {
+    try {
+      const validation = resetConfirmSchema.safeParse(req.body);
+      if (!validation.success) {
+        return res.status(400).json({
+          success: false,
+          error: 'Invalid input',
+          details: validation.error.issues
+        });
+      }
+
+      const { token, new_password } = validation.data;
+      const tokenRow = db.prepare(`
+        SELECT id, email, expires_at, used
+        FROM password_reset_tokens
+        WHERE token_hash = ?
+      `).get(sha256Hex(token)) as { id: string; email: string; expires_at: string; used: number } | undefined;
+
+      const expired = !tokenRow || tokenRow.used !== 0 || new Date(tokenRow.expires_at).getTime() <= Date.now();
+      // One generic error body for invalid, used, and expired tokens alike (no oracle).
+      if (expired) {
+        return res.status(400).json({
+          success: false,
+          error: 'Invalid or expired reset code'
+        });
+      }
+
+      const passwordHash = await bcrypt.hash(new_password, 12);
+      const update = db.prepare('UPDATE users SET password_hash = ? WHERE email = ?')
+        .run(passwordHash, tokenRow!.email);
+      if (update.changes === 0) {
+        // Account vanished between request and confirm: fail closed, generic shape.
+        return res.status(400).json({
+          success: false,
+          error: 'Invalid or expired reset code'
+        });
+      }
+
+      db.prepare('UPDATE password_reset_tokens SET used = 1 WHERE id = ?').run(tokenRow!.id);
+      // Single-use hygiene: retire any other outstanding tokens for the account.
+      db.prepare('UPDATE password_reset_tokens SET used = 1 WHERE email = ? AND used = 0').run(tokenRow!.email);
+
+      logger.info('Password reset completed');
+      res.json({ success: true, message: 'Password updated. Sign in with your new password.' });
+    } catch (error) {
+      logger.error('Password reset error:', error);
+      res.status(500).json({
+        success: false,
+        error: 'Password reset failed'
+      });
+    }
   });
 
   return router;
