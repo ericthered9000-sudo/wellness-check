@@ -11,13 +11,18 @@ import rateLimit from 'express-rate-limit';
 import cookieParser from 'cookie-parser';
 import { logger } from './utils/logger';
 import { analyzeWellness, recordDailyScore, checkForAlerts } from './pattern';
+import { runCheckinRequestEventsMigration } from './migrations/checkinRequestMigration';
 import medicationsRouter from './routes/medications';
 import reportsRouter from './routes/reports';
 import visitsRouter from './routes/visits';
 import wellnessRouter from './routes/wellness';
 import activityRoutes from './routes/activity';
 import alertsRoutes from './routes/alerts';
-import { pushAlertToFamilyDevices, FCM_PUSH_EVENT_TYPES } from './fcm';
+import {
+  pushAlertToFamilyDevices,
+  pushCheckInRequestToSeniorDevices,
+  FCM_PUSH_EVENT_TYPES,
+} from './fcm';
 import { initVisits } from './visits';
 import { setDb as setMedsDb, initMedicationTables } from './medications';
 import { setMedicationsRouteDb } from './routes/medications';
@@ -139,7 +144,7 @@ function runSchemaMigrations(database: betterSqlite3.Database): void {
       CREATE TABLE activity_events_migrated (
         id TEXT PRIMARY KEY,
         user_id TEXT NOT NULL,
-        type TEXT NOT NULL CHECK(type IN ('motion', 'location', 'screen', 'charging', 'checkin', 'fall', 'no_movement', 'emergency')),
+        type TEXT NOT NULL CHECK(type IN ('motion', 'location', 'screen', 'charging', 'checkin', 'fall', 'no_movement', 'emergency', 'sos_alert', 'steps', 'checkin_request')),
         timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
         value TEXT,
         created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
@@ -310,7 +315,7 @@ function runBe002ActivityEventsMigration(
       `CREATE TABLE activity_events_migrated (
         id TEXT PRIMARY KEY,
         user_id TEXT NOT NULL,
-        type TEXT NOT NULL CHECK(type IN ('motion', 'location', 'screen', 'charging', 'checkin', 'fall', 'no_movement', 'emergency', 'sos_alert')),
+        type TEXT NOT NULL CHECK(type IN ('motion', 'location', 'screen', 'charging', 'checkin', 'fall', 'no_movement', 'emergency', 'sos_alert', 'steps', 'checkin_request')),
         timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
         value TEXT,
         created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
@@ -550,7 +555,7 @@ function runStepsActivityEventsMigration(
       `CREATE TABLE activity_events_migrated (
         id TEXT PRIMARY KEY,
         user_id TEXT NOT NULL,
-        type TEXT NOT NULL CHECK(type IN ('motion', 'location', 'screen', 'charging', 'checkin', 'fall', 'no_movement', 'emergency', 'sos_alert', 'steps')),
+        type TEXT NOT NULL CHECK(type IN ('motion', 'location', 'screen', 'charging', 'checkin', 'fall', 'no_movement', 'emergency', 'sos_alert', 'steps', 'checkin_request')),
         timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
         value TEXT,
         created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
@@ -792,6 +797,11 @@ db = runBe002ActivityEventsMigration(db, dbPath);
 // guarded UNIQUE(user_id). Both run during DB init, BEFORE routes bind.
 db = runStepsActivityEventsMigration(db, dbPath);
 db = runTrain001SubscriptionsDeDupe(db);
+// bob-hb-checkin-001 BE002 follow-up: widen activity_events.type CHECK to
+// accept 'checkin_request' — the mirrored row the family route writes when a
+// family member asks a senior for a check-in. Content-guarded + idempotent
+// at service start, still BEFORE routes bind.
+db = runCheckinRequestEventsMigration(db, dbPath);
 
 // Inject DB into medications service
 setMedsDb(db);
@@ -844,7 +854,7 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS activity_events (
     id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL,
-    type TEXT NOT NULL CHECK(type IN ('motion', 'location', 'screen', 'charging', 'checkin', 'fall', 'no_movement', 'emergency', 'sos_alert', 'steps')),
+    type TEXT NOT NULL CHECK(type IN ('motion', 'location', 'screen', 'charging', 'checkin', 'fall', 'no_movement', 'emergency', 'sos_alert', 'steps', 'checkin_request')),
     timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
     value TEXT,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
@@ -1710,6 +1720,12 @@ app.post(['/api/checkin', '/api/v1/checkin'], authMiddleware, checkinLimiter, (r
       });
       emitCheckInNotification(user.id, checkInData);
 
+      // bob-hb-checkin-001 (RC1): family-device FCM push for senior check-ins.
+      // Fire-and-forget: a push failure must never fail the check-in write.
+      if (FCM_PUSH_EVENT_TYPES.has('checkin')) {
+        void pushAlertToFamilyDevices(db, user.id, 'checkin', { status, message });
+      }
+
       // Auto-resolve any pending check-in requests for this senior
       db.prepare(`
         UPDATE alerts
@@ -1748,6 +1764,13 @@ app.post(['/api/checkin', '/api/v1/checkin'], authMiddleware, checkinLimiter, (r
       }
 
       const seniorId = connection.senior_id;
+
+      // bob-hb-checkin-001 (senior push): resolve the requester's display name
+      // once, for the FCM notification copy.
+      const requester = db
+        .prepare('SELECT display_name FROM users WHERE id = ?')
+        .get(user.id) as { display_name?: string } | undefined;
+
       const requestId = `${user.id}-request-${Date.now()}`;
 
       db.prepare(`
@@ -1772,6 +1795,29 @@ app.post(['/api/checkin', '/api/v1/checkin'], authMiddleware, checkinLimiter, (r
         message: message || 'A family member requested a check-in.',
         timestamp
       });
+
+      // bob-hb-checkin-001 (R3): mirror the request into activity_events so it
+      // appears on the family timeline. BE002 widened the type CHECK to accept
+      // 'checkin_request'.
+      db.prepare(
+        'INSERT INTO activity_events (id, user_id, type, value) VALUES (?, ?, ?, ?)',
+      ).run(
+        requestId,
+        user.id,
+        'checkin_request',
+        JSON.stringify({
+          request_id: requestId,
+          senior_id: seniorId,
+          requester_id: user.id,
+          status: 'pending',
+          message,
+          timestamp
+        })
+      );
+
+      // bob-hb-checkin-001 (senior push): FCM push to the senior's OWN device
+      // tokens. Fire-and-forget: a push failure must never fail the write.
+      void pushCheckInRequestToSeniorDevices(db, seniorId, requester?.display_name, message);
 
       return res.status(201).json({
         success: true,

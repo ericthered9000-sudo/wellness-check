@@ -1,9 +1,11 @@
 /**
- * FCM push sender (bob-hb-fcm-001).
+ * FCM push sender (bob-hb-fcm-001; extended by bob-hb-checkin-001).
  *
- * Sends family-visible alert notifications over Firebase Cloud Messaging v1
- * when a senior's activity stream records an SOS or pattern alert
- * (sos_alert / emergency / fall / no_movement).
+ * Sends alert notifications over Firebase Cloud Messaging v1: family devices
+ * receive SOS/pattern alerts plus senior check-ins (sos_alert / emergency /
+ * fall / no_movement / checkin), and the senior's own devices receive a direct
+ * push when a family member requests a check-in (checkin_request — the only
+ * push-to-senior path).
  *
  * Credentials: the Firebase service account JSON is delivered base64-encoded
  * via FCM_SERVICE_ACCOUNT_B64. The encoded value and all fields derived from
@@ -18,12 +20,13 @@ import crypto from 'crypto';
 import * as betterSqlite3 from 'better-sqlite3';
 import { logger } from './utils/logger';
 
-/** Activity event types that trigger a family push. SOS = sos_alert/emergency, pattern = fall/no_movement. */
+/** Activity event types that trigger a family push. SOS = sos_alert/emergency, pattern = fall/no_movement, checkin = senior check-in. */
 export const FCM_PUSH_EVENT_TYPES: Set<string> = new Set([
   'sos_alert',
   'emergency',
   'fall',
   'no_movement',
+  'checkin',
 ]);
 
 const ACCESS_TOKEN_URL = 'https://oauth2.googleapis.com/token';
@@ -153,6 +156,15 @@ function buildNotificationContent(
         body: `${name} has not moved${hoursText}. Please check in.`,
       };
     }
+    case 'checkin': {
+      const checkinMessage = typeof value?.message === 'string' ? value.message.trim() : '';
+      return {
+        title: 'Check-in received',
+        body: checkinMessage
+          ? `${name} checked in: "${checkinMessage}"`
+          : `${name} checked in. All is well.`,
+      };
+    }
     default: {
       const isNineOneOne =
         eventType === 'emergency' &&
@@ -164,6 +176,57 @@ function buildNotificationContent(
       return { title: 'Emergency SOS', body };
     }
   }
+}
+
+/**
+ * Deliver one FCM message to each of the given tokens, dropping any token the
+ * FCM API permanently rejects (stale/rotated device). Never throws.
+ */
+async function deliverToTokens(
+  db: betterSqlite3.Database,
+  tokens: Array<{ id: string; fcm_token: string }>,
+  accessToken: string,
+  label: string,
+  title: string,
+  body: string,
+  data: { event_type: string; senior_id: string; ts: string },
+): Promise<{ attempted: number; sent: number; invalidated: number }> {
+  const result = { attempted: 0, sent: 0, invalidated: 0 };
+  const deleteToken = db.prepare('DELETE FROM device_tokens WHERE id = ?');
+
+  for (const row of tokens) {
+    result.attempted += 1;
+    try {
+      const res = await fetch(FCM_SEND_URL, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          message: {
+            token: row.fcm_token,
+            notification: { title, body },
+            data: { ...data },
+            android: { priority: 'HIGH', channelId: 'alerts' },
+          },
+        }),
+      });
+      const payload = await res.json().catch(() => null);
+      if (res.ok) {
+        result.sent += 1;
+      } else if (isPermanentTokenRejection(res.status, payload)) {
+        // Stale/rotated device token — drop it so future sends skip it.
+        deleteToken.run(row.id);
+        result.invalidated += 1;
+      } else {
+        logger.error(`FCM send rejected with status ${res.status} (${label})`);
+      }
+    } catch (err) {
+      logger.error(`FCM send network error (${label})`, err);
+    }
+  }
+  return result;
 }
 
 /**
@@ -206,51 +269,83 @@ export async function pushAlertToFamilyDevices(
       eventType === 'no_movement' && typeof value?.hours === 'number' ? value.hours : undefined;
     const { title, body } = buildNotificationContent(eventType, seniorName, value, noMovementHours);
 
-    const deleteToken = db.prepare('DELETE FROM device_tokens WHERE id = ?');
-
-    for (const row of tokens) {
-      attempted.attempted += 1;
-      try {
-        const res = await fetch(FCM_SEND_URL, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${accessToken}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            message: {
-              token: row.fcm_token,
-              notification: { title, body },
-              data: {
-                event_type: eventType,
-                senior_id: seniorId,
-                ts: new Date().toISOString(),
-              },
-              android: { priority: 'HIGH', channelId: 'alerts' },
-            },
-          }),
-        });
-        const payload = await res.json().catch(() => null);
-        if (res.ok) {
-          attempted.sent += 1;
-        } else if (isPermanentTokenRejection(res.status, payload)) {
-          // Stale/rotated device token — drop it so future sends skip it.
-          deleteToken.run(row.id);
-          attempted.invalidated += 1;
-        } else {
-          logger.error(`FCM send rejected with status ${res.status} (event ${eventType})`);
-        }
-      } catch (err) {
-        logger.error(`FCM send network error (event ${eventType})`, err);
-      }
-    }
-    logger.info(
-      `FCM push for ${eventType}: attempted=${attempted.attempted} sent=${attempted.sent} invalidated=${attempted.invalidated}`,
+    const counters = await deliverToTokens(
+      db,
+      tokens,
+      accessToken,
+      `event ${eventType}`,
+      title,
+      body,
+      {
+        event_type: eventType,
+        senior_id: seniorId,
+        ts: new Date().toISOString(),
+      },
     );
-    return attempted;
+    logger.info(
+      `FCM push for ${eventType}: attempted=${counters.attempted} sent=${counters.sent} invalidated=${counters.invalidated}`,
+    );
+    return counters;
   } catch (err) {
     logger.error(`FCM push for ${eventType} failed`, err);
     return attempted;
+  }
+}
+
+/**
+ * Push a family check-in request to the senior's OWN registered device tokens
+ * (bob-hb-checkin-001 RC2 Wall 1: the only push-to-senior path). Same
+ * fire-and-forget policy; never throws; returns delivery counters.
+ */
+export async function pushCheckInRequestToSeniorDevices(
+  db: betterSqlite3.Database,
+  seniorId: string,
+  requestedByName?: string | null,
+  message?: string,
+): Promise<{ attempted: number; sent: number; invalidated: number }> {
+  const empty = { attempted: 0, sent: 0, invalidated: 0 };
+  try {
+    const account = getServiceAccount();
+    if (!account) return empty;
+
+    const accessToken = await getAccessToken();
+    if (!accessToken) return empty;
+
+    const tokens = db
+      .prepare('SELECT id, fcm_token FROM device_tokens WHERE user_id = ?')
+      .all(seniorId) as Array<{ id: string; fcm_token: string }>;
+    if (tokens.length === 0) {
+      logger.info('FCM push for checkin_request (to senior): no registered senior devices');
+      return empty;
+    }
+
+    const name =
+      requestedByName && requestedByName.trim() ? requestedByName.trim() : 'A family member';
+    const trimmedMessage = typeof message === 'string' ? message.trim() : '';
+    const body = trimmedMessage
+      ? `${name} is asking you to check in: "${trimmedMessage}"`
+      : `${name} is asking you to check in. Tap to respond.`;
+
+    const counters = await deliverToTokens(
+      db,
+      tokens,
+      accessToken,
+      'event checkin_request (to senior)',
+      'Check-in request',
+      body,
+      {
+        event_type: 'checkin_request',
+        senior_id: seniorId,
+        ts: new Date().toISOString(),
+      },
+    );
+    logger.info(
+      `FCM push for checkin_request (to senior): attempted=${counters.attempted} sent=${counters.sent} invalidated=${counters.invalidated}`,
+    );
+    return counters;
+  } catch (err) {
+    logger.error('FCM push for checkin_request (to senior) failed', err);
+    return empty;
   }
 }
 
