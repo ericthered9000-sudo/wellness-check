@@ -208,7 +208,10 @@ async function deliverToTokens(
             token: row.fcm_token,
             notification: { title, body },
             data: { ...data },
-            android: { priority: 'HIGH', channelId: 'alerts' },
+            // FCM v1: channel must ride android.notification.channel_id (bare
+            // android.channelId is rejected with 400 INVALID_ARGUMENT; dry-run
+            // gate proved channel_id parses, bogus fields still 400).
+            android: { priority: 'HIGH', notification: { channel_id: 'alerts' } },
           },
         }),
       });
