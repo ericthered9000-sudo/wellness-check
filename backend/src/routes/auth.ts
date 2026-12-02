@@ -7,7 +7,6 @@ import { authLimiter } from '../middleware/rateLimit';
 import { AuthRequest } from '../types/auth';
 import * as betterSqlite3 from 'better-sqlite3';
 import crypto from 'crypto';
-import nodemailer from 'nodemailer';
 
 const router = Router();
 
@@ -346,15 +345,6 @@ export default (db: betterSqlite3.Database) => {
           VALUES (?, ?, ?, ?, 0, ?)
         `).run(id, user.email, sha256Hex(rawToken), expiresAt, new Date().toISOString());
 
-        const mailTransport = nodemailer.createTransport({
-          host: process.env.SMTP_HOST as string,
-          port: Number(process.env.SMTP_PORT),
-          secure: Number(process.env.SMTP_PORT) === 465,
-          auth: {
-            user: process.env.SMTP_USER as string,
-            pass: process.env.SMTP_PASS as string,
-          },
-        });
         // The client has no deep-link scheme yet (app.json carries no scheme),
         // so the email carries BOTH the plain-text https link to the
         // backend-hosted web form and the raw code for in-app paste entry.
@@ -369,13 +359,40 @@ export default (db: betterSqlite3.Database) => {
           'and paste this code:\n' +
           rawToken;
 
-        await mailTransport.sendMail({
-          from: process.env.MAIL_FROM as string,
-          to: user.email,
-          subject: 'HomeBeacon password reset',
-          text: mailBody,
-        });
-        logger.info('Password reset email sent');
+        // Resend HTTPS API instead of SMTP: Railway blocks outbound SMTP
+        // ports (25/465/587) on non-Pro plans, so connects hung to nodemailer's
+        // 120 s default timeout (bob-hb-maildiag-001, James-approved Option 2).
+        // HTTPS rides normal egress; SMTP_PASS already holds the same re_... key
+        // the SMTP path used (no separate credential exists).
+        const resendApiKey = process.env.SMTP_PASS as string;
+        const abortController = new AbortController();
+        const abortTimer = setTimeout(() => abortController.abort(), 10000);
+        try {
+          const resendResponse = await fetch('https://api.resend.com/emails', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${resendApiKey}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              from: process.env.MAIL_FROM as string,
+              to: user.email,
+              subject: 'HomeBeacon password reset',
+              text: mailBody,
+            }),
+            signal: abortController.signal,
+          });
+          if (!resendResponse.ok) {
+            const resendError = (await resendResponse.text()).slice(0, 400);
+            throw new Error(
+              `Resend API send failed (HTTP ${resendResponse.status}): ${resendError}`
+            );
+          }
+          const resendResult = await resendResponse.json() as { id?: string };
+          logger.info(`Password reset email sent (resend id: ${resendResult.id ?? 'unknown'})`);
+        } finally {
+          clearTimeout(abortTimer);
+        }
       } else if (user) {
         logger.warn('Password reset requested but mail is not configured; no reset email sent');
         await enumSafeTimingNormalize();
@@ -386,7 +403,15 @@ export default (db: betterSqlite3.Database) => {
       // Always the same response: no account-existence signal.
       res.json({ ok: true });
     } catch (error) {
-      logger.error('Password reset request error:', error);
+      // The prod logger renders non-strings via String() ([object Object] in
+      // the 2026-11-30 logs), so stringify here; whitelisting Error name+
+      // message keeps the fetch Authorization header out of any log line.
+      const errorDetail = (
+        error instanceof Error
+          ? JSON.stringify({ name: error.name, message: error.message }, null, 0)
+          : (JSON.stringify(error, null, 0) ?? String(error))
+      ).replace(/Bearer re_[A-Za-z0-9_-]+/gi, 'Bearer ***');
+      logger.error(`Password reset request error: ${errorDetail}`);
       // Never 500 this route: a uniform 200 keeps the enumeration guard intact.
       res.json({ ok: true });
     }
