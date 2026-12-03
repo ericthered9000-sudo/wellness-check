@@ -27,6 +27,11 @@ export default (db: betterSqlite3.Database) => {
 
       const userId = req.user.id;
 
+      // Wrap the ordered-delete sequence in a single transaction: if any
+      // statement fails mid-path the whole deletion rolls back, instead of
+      // leaving a half-deleted account behind a still-live users row
+      // (bob-hb-backlog12-01).
+      db.transaction(() => {
       // Delete all user data in correct order (foreign key constraints)
       // 1. Delete activity events
       db.prepare('DELETE FROM activity_events WHERE user_id = ?').run(userId);
@@ -67,8 +72,18 @@ export default (db: betterSqlite3.Database) => {
       // 9. Delete senior profile
       db.prepare('DELETE FROM senior_profiles WHERE user_id = ?').run(userId);
 
+      // 9b. Delete alert rows for this user (bob-hb-backlog12-01: the
+      // ordered-delete chain never touched `alerts`, so a deleted senior's
+      // SOS/pattern/checkin_request rows survived as orphans). alerts.user_id
+      // always holds the senior's id (fall/no-movement and checkin_request
+      // writes set user_id only; family ids live in data.requestedBy), and
+      // senior_id is only ever a senior's id (legacy column, backfilled from
+      // user_id), so this OR cannot over-delete a family user's rows.
+      db.prepare('DELETE FROM alerts WHERE user_id = ? OR senior_id = ?').run(userId, userId);
+
       // 10. Finally delete the user
       db.prepare('DELETE FROM users WHERE id = ?').run(userId);
+      })(userId);
 
       res.json({
         success: true,

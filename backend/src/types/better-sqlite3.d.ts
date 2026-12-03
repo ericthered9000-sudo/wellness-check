@@ -10,6 +10,7 @@ declare module 'better-sqlite3' {
     prepare(sql: string): Statement;
     close(): void;
     pragma(sql: string): any;
+    transaction(fn: (...args: any[]) => any): (...args: any[]) => any;
   }
   
   export default Database;
