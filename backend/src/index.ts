@@ -1770,21 +1770,49 @@ app.post(['/api/checkin', '/api/v1/checkin'], authMiddleware, checkinLimiter, (r
         return res.status(400).json({ error: 'Family check-ins must use status: pending' });
       }
 
-      // Resolve the connected senior for this family member (ignore any body.userId
-      // provided by the client and always pick the most recent family connection).
-      const connection = db.prepare(`
-        SELECT senior_id FROM family_connections
-        WHERE family_member_id = ?
-        ORDER BY created_at DESC LIMIT 1
-      `).get(user.id) as { senior_id: string } | undefined;
+      // Resolve the requested senior for this family member. bob-hb-routing-feed-01
+      // (T1) bug fix: the family view passes the tapped senior, but this route
+      // used to always pick the MOST RECENT family connection — with two
+      // connected seniors the push went to the wrong senior. Now: an explicit
+      // selection (body.senior_id or body.seniorId) is honored when it matches
+      // one of the caller's connections; a request naming an unconnected senior
+      // fails closed (403); a request with no selection keeps the legacy
+      // newest-connection fallback, with a warning rail line so fallbacks stay
+      // visible in production logs.
+      const requestedSeniorId =
+        typeof req.body?.senior_id === 'string' && req.body.senior_id.trim()
+          ? req.body.senior_id.trim()
+          : typeof req.body?.seniorId === 'string' && req.body.seniorId.trim()
+            ? req.body.seniorId.trim()
+            : null;
 
-      if (!connection) {
+      const connections = db.prepare(`
+        SELECT id, senior_id FROM family_connections
+        WHERE family_member_id = ?
+        ORDER BY created_at DESC
+      `).all(user.id) as Array<{ id: string; senior_id: string }>;
+
+      if (connections.length === 0) {
         return res.status(403).json({
           error: 'No connected senior found. You must be connected to a senior to request a check-in.'
         });
       }
 
-      const seniorId = connection.senior_id;
+      let seniorId: string;
+      if (requestedSeniorId) {
+        const selected = connections.find((connection) => connection.senior_id === requestedSeniorId);
+        if (!selected) {
+          return res.status(403).json({ error: 'Not connected to the requested senior.' });
+        }
+        seniorId = selected.senior_id;
+      } else {
+        // Legacy behavior: most recent family connection wins.
+        seniorId = connections[0].senior_id;
+        logger.warn(
+          'checkin_request: no senior selection, falling back to newest family connection',
+          { familyUserId: user.id, seniorId, connectionCount: connections.length },
+        );
+      }
 
       // bob-hb-checkin-001 (senior push): resolve the requester's display name
       // once, for the FCM notification copy.
@@ -1793,6 +1821,14 @@ app.post(['/api/checkin', '/api/v1/checkin'], authMiddleware, checkinLimiter, (r
         .get(user.id) as { display_name?: string } | undefined;
 
       const requestId = `${user.id}-request-${Date.now()}`;
+
+      // bob-hb-routing-feed-01 (T2): echo the display name of the targeted
+      // senior so the client (and QA) can prove the FCM push went to the
+      // intended senior, not just to "a" senior.
+      const targetedSenior = db
+        .prepare('SELECT display_name FROM users WHERE id = ?')
+        .get(seniorId) as { display_name?: string } | undefined;
+      const seniorName = targetedSenior?.display_name ?? null;
 
       db.prepare(`
         INSERT INTO alerts (id, senior_id, user_id, type, level, message, data, created_at)
@@ -1843,6 +1879,7 @@ app.post(['/api/checkin', '/api/v1/checkin'], authMiddleware, checkinLimiter, (r
       return res.status(201).json({
         success: true,
         seniorId,
+        seniorName,
         requestId,
         message: message || 'A family member requested a check-in.',
         timestamp
@@ -1986,6 +2023,22 @@ app.post('/api/v1/device-tokens', authMiddleware, (req: AuthRequest, res) => {
       db.prepare(
         'UPDATE device_tokens SET user_id = ?, platform = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?'
       ).run(userId, platformValue, existing.id);
+
+      // bob-hb-routing-feed-01 (T3): exactly one live row per (user_id,
+      // platform) — drop platform-mate rows now that this token owns the
+      // slot, so stale reinstall-time tokens stop piling up as silently dead
+      // push targets.
+      const pruned = db
+        .prepare('DELETE FROM device_tokens WHERE user_id = ? AND platform = ? AND id != ?')
+        .run(userId, platformValue, existing.id);
+      if (pruned.changes > 0) {
+        logger.info('Device token re-bound: pruned superseded rows for platform', {
+          userId,
+          platform: platformValue,
+          pruned: pruned.changes,
+        });
+      }
+
       return res.status(200).json({ success: true, id: existing.id });
     }
     // House-style id (mirrors the web-push register route) — no crypto import needed here.
@@ -1993,6 +2046,22 @@ app.post('/api/v1/device-tokens', authMiddleware, (req: AuthRequest, res) => {
     db.prepare(
       'INSERT INTO device_tokens (id, user_id, fcm_token, platform, updated_at) VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)'
     ).run(id, userId, fcm_token, platformValue);
+
+    // bob-hb-routing-feed-01 (T3): exactly one live row per (user_id, platform).
+    // Reinstalls mint brand-new FCM tokens, so every registration used to add a
+    // fresh row while the previous rows went silently dead — deliveries then
+    // attempted every stale token on every send. Prune the superseded rows.
+    const pruned = db
+      .prepare('DELETE FROM device_tokens WHERE user_id = ? AND platform = ? AND id != ?')
+      .run(userId, platformValue, id);
+    if (pruned.changes > 0) {
+      logger.info('Device token registered: pruned superseded rows for platform', {
+        userId,
+        platform: platformValue,
+        pruned: pruned.changes,
+      });
+    }
+
     return res.status(201).json({ success: true, id });
   } catch (error) {
     logger.error('Device token registration error', error);

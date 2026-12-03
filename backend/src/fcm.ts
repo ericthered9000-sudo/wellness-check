@@ -318,7 +318,9 @@ export async function pushCheckInRequestToSeniorDevices(
       .prepare('SELECT id, fcm_token FROM device_tokens WHERE user_id = ?')
       .all(seniorId) as Array<{ id: string; fcm_token: string }>;
     if (tokens.length === 0) {
-      logger.info('FCM push for checkin_request (to senior): no registered senior devices');
+      logger.info(
+        `FCM push for checkin_request (to senior) [senior=${seniorId}]: no registered senior devices`,
+      );
       return empty;
     }
 
@@ -343,11 +345,14 @@ export async function pushCheckInRequestToSeniorDevices(
       },
     );
     logger.info(
-      `FCM push for checkin_request (to senior): attempted=${counters.attempted} sent=${counters.sent} invalidated=${counters.invalidated}`,
+      `FCM push for checkin_request (to senior) [senior=${seniorId}]: attempted=${counters.attempted} sent=${counters.sent} invalidated=${counters.invalidated}`,
     );
     return counters;
   } catch (err) {
-    logger.error('FCM push for checkin_request (to senior) failed', err);
+    logger.error(
+      `FCM push for checkin_request (to senior) [senior=${seniorId}] failed`,
+      err,
+    );
     return empty;
   }
 }
