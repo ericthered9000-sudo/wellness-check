@@ -62,16 +62,20 @@ export function initReportsTable(): void {
 }
 
 // Types
+// bob-hb-legacyfix-001: metric fields are number | null. Unwired/absent data
+// (step_summaries, heart_rate_readings, sleep_sessions tables are optional on
+// deployed volumes; no medication records) now reports null instead of a
+// fabricated zero/100 baseline. Stored rows may hold either.
 export interface WeeklyReport {
   id: string;
   senior_id: string;
   week_start: string;
   week_end: string;
-  avg_wellness_score: number;
-  steps_avg: number;
-  heart_rate_avg: number;
-  sleep_avg: number;
-  medication_adherence: number;
+  avg_wellness_score: number | null;
+  steps_avg: number | null;
+  heart_rate_avg: number | null;
+  sleep_avg: number | null;
+  medication_adherence: number | null;
   insights: string;
   created_at: string;
 }
@@ -98,22 +102,24 @@ export function generateWeeklyReport(seniorId: string, weekStart?: string): Week
   const sleepData = getSleepData(seniorId, weekStartStr, weekEndStr);
   const adherenceData = getMedicationAdherence(seniorId, 7);
   
-  // Calculate averages
+  // bob-hb-legacyfix-001: an average only exists when real rows feed it.
+  // No rows -> null (was 0), so consumers can distinguish "no data" from a
+  // measured zero instead of treating every empty week as 0.
   const avgWellnessScore = wellnessScores.length > 0 
     ? Math.round(wellnessScores.reduce((sum, s) => sum + s.score, 0) / wellnessScores.length * 100) / 100
-    : 0;
+    : null;
   
   const stepsAvg = stepSummaries.length > 0
     ? Math.round(stepSummaries.reduce((sum, s) => sum + s.steps, 0) / stepSummaries.length)
-    : 0;
+    : null;
   
   const heartRateAvg = heartRateReadings.length > 0
     ? Math.round(heartRateReadings.reduce((sum, h) => sum + h.bpm, 0) / heartRateReadings.length * 10) / 10
-    : 0;
+    : null;
   
   const sleepAvg = sleepData.length > 0
     ? Math.round(sleepData.reduce((sum, s) => sum + s.duration_minutes, 0) / sleepData.length / 60 * 10) / 10
-    : 0;
+    : null;
   
   const medicationAdherence = adherenceData.overall;
   
@@ -269,12 +275,13 @@ function getSleepData(seniorId: string, startDate: string, endDate: string): { d
   `).all(seniorId, startDate, endDate) as any[];
 }
 
-function getMedicationAdherence(seniorId: string, days: number): { overall: number; byMedication: any[] } {
-  // Medications are stored in startup-wired tables, but degrade consistently
-  // when either side is absent (matches the "no scheduled doses" semantics:
-  // overall defaults to 100 with nothing to miss).
+function getMedicationAdherence(seniorId: string, days: number): { overall: number | null; byMedication: any[] } {
+  // bob-hb-legacyfix-001: no medication records means there is no adherence
+  // to report. Missing tables OR a senior with no active medications OR no
+  // scheduled doses all report overall:null instead of the old default-100
+  // (which fabricated a perfect-adherence baseline from nothing).
   if (tableMissing('medications') || tableMissing('medication_logs')) {
-    return { overall: 100, byMedication: [] };
+    return { overall: null, byMedication: [] };
   }
   const database = requireDb();
   const medicationsStmt = database.prepare(`
@@ -303,7 +310,7 @@ function getMedicationAdherence(seniorId: string, days: number): { overall: numb
     totalTaken += logCount.count;
   }
   
-  const overall = totalScheduled > 0 ? Math.round((totalTaken / totalScheduled) * 100) : 100;
+  const overall = totalScheduled > 0 ? Math.round((totalTaken / totalScheduled) * 100) : null;
   
   return { overall, byMedication: [] };
 }
@@ -311,57 +318,78 @@ function getMedicationAdherence(seniorId: string, days: number): { overall: numb
 // ==================== Insights Generation ====================
 
 function generateInsights(data: {
-  avgWellnessScore: number;
-  stepsAvg: number;
-  heartRateAvg: number;
-  sleepAvg: number;
-  medicationAdherence: number;
+  avgWellnessScore: number | null;
+  stepsAvg: number | null;
+  heartRateAvg: number | null;
+  sleepAvg: number | null;
+  medicationAdherence: number | null;
 }): string {
+  // bob-hb-legacyfix-001: insights may only reference metrics that have real
+  // rows. The old version treated missing/unwired sources as zeros and then
+  // narrated clinical advice ("Your sleep has been poor...", elevated heart
+  // rate, low activity) from those fabricated numbers. A metric of null is
+  // no data — it gets no narrative. With no metric available at all, the
+  // report says so explicitly instead of inventing a story.
   const insights: string[] = [];
   
-  // Wellness score insights
-  if (data.avgWellnessScore >= 80) {
-    insights.push('Great job! Your wellness score is consistently high.');
-  } else if (data.avgWellnessScore >= 60) {
-    insights.push('Your wellness score is holding up well. Small improvements could make a big difference.');
-  } else {
-    insights.push('Your wellness score has been lower than usual. Consider resting more or checking in with a healthcare provider.');
+  // Wellness score insights (wellness_scores is boot-wired, so a score here
+  // is a real stored value)
+  if (data.avgWellnessScore !== null) {
+    if (data.avgWellnessScore >= 80) {
+      insights.push('Great job! Your wellness score is consistently high.');
+    } else if (data.avgWellnessScore >= 60) {
+      insights.push('Your wellness score is holding up well. Small improvements could make a big difference.');
+    } else {
+      insights.push('Your wellness score has been lower than usual. Consider resting more or checking in with a healthcare provider.');
+    }
   }
   
   // Steps insights
-  if (data.stepsAvg >= 8000) {
-    insights.push('Excellent step count! You\'re meeting daily activity goals.');
-  } else if (data.stepsAvg >= 5000) {
-    insights.push('Good activity level. Try to add a few more steps each day.');
-  } else {
-    insights.push('Your activity level is low. Consider light walks or gentle exercise.');
+  if (data.stepsAvg !== null) {
+    if (data.stepsAvg >= 8000) {
+      insights.push('Excellent step count! You\'re meeting daily activity goals.');
+    } else if (data.stepsAvg >= 5000) {
+      insights.push('Good activity level. Try to add a few more steps each day.');
+    } else {
+      insights.push('Your activity level is low. Consider light walks or gentle exercise.');
+    }
   }
   
   // Sleep insights
-  if (data.sleepAvg >= 7) {
-    insights.push('Great sleep! You\'re getting the recommended 7+ hours per night.');
-  } else if (data.sleepAvg >= 6) {
-    insights.push('Your sleep is a bit low. Aim for 7-8 hours for optimal health.');
-  } else {
-    insights.push('Your sleep has been poor recently. Consider a bedtime routine or relaxation techniques.');
+  if (data.sleepAvg !== null) {
+    if (data.sleepAvg >= 7) {
+      insights.push('Great sleep! You\'re getting the recommended 7+ hours per night.');
+    } else if (data.sleepAvg >= 6) {
+      insights.push('Your sleep is a bit low. Aim for 7-8 hours for optimal health.');
+    } else {
+      insights.push('Your sleep has been poor recently. Consider a bedtime routine or relaxation techniques.');
+    }
   }
   
   // Heart rate insights
-  if (data.heartRateAvg >= 60 && data.heartRateAvg <= 100) {
-    insights.push('Your heart rate is in the normal range (60-100 BPM).');
-  } else if (data.heartRateAvg > 100) {
-    insights.push('Your heart rate has been elevated. Consider resting and monitoring.');
-  } else {
-    insights.push('Your heart rate has been lower than usual. This may be normal for you.');
+  if (data.heartRateAvg !== null) {
+    if (data.heartRateAvg >= 60 && data.heartRateAvg <= 100) {
+      insights.push('Your heart rate is in the normal range (60-100 BPM).');
+    } else if (data.heartRateAvg > 100) {
+      insights.push('Your heart rate has been elevated. Consider resting and monitoring.');
+    } else {
+      insights.push('Your heart rate has been lower than usual. This may be normal for you.');
+    }
   }
   
-  // Medication adherence
-  if (data.medicationAdherence >= 95) {
-    insights.push('Perfect medication adherence! Keep it up.');
-  } else if (data.medicationAdherence >= 80) {
-    insights.push('Good job taking most of your medications. Try to improve consistency.');
-  } else {
-    insights.push('Your medication adherence needs attention. Consider using reminders.');
+  // Medication adherence (null = no medication records, never narrated)
+  if (data.medicationAdherence !== null) {
+    if (data.medicationAdherence >= 95) {
+      insights.push('Perfect medication adherence! Keep it up.');
+    } else if (data.medicationAdherence >= 80) {
+      insights.push('Good job taking most of your medications. Try to improve consistency.');
+    } else {
+      insights.push('Your medication adherence needs attention. Consider using reminders.');
+    }
+  }
+  
+  if (insights.length === 0) {
+    return 'No data available for insights this week.';
   }
   
   return insights.join(' ');
