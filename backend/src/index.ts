@@ -1553,48 +1553,12 @@ app.get('/api/activity/:userId', authMiddleware, (req: AuthRequest, res) => {
   })));
 });
 
-// Wellness Score API - Protected routes
-app.get('/api/wellness/:userId', authMiddleware, (req: AuthRequest, res) => {
-  const { userId } = req.params;
-  const { date } = req.query;
-  
-  // Users can only view their own wellness, or family can view their senior's
-  if (req.user && req.user.id !== userId) {
-    // Check if user is family member with permission to view this senior
-    const connection = db.prepare(
-      'SELECT * FROM family_connections WHERE senior_id = ? AND family_member_id = ?'
-    ).get(userId, req.user.id);
-    
-    if (!connection) {
-      return res.status(403).json({ error: 'Access denied' });
-    }
-  }
-  
-  const targetDate = date || new Date().toISOString().split('T')[0];
-  
-  const score = db.prepare(
-    'SELECT * FROM wellness_scores WHERE senior_id = ? AND date = ?'
-  ).get(userId, targetDate);
-  
-  if (!score) {
-    const recentActivity = db.prepare(`
-      SELECT COUNT(*) as count FROM activity_events 
-      WHERE user_id = ? AND timestamp >= datetime('now', '-24 hours')
-    `).get(userId) as { count: number };
-    
-    const calculatedScore = Math.min(100, (recentActivity.count * 5) + 50);
-    
-    return res.json({
-      seniorId: userId,
-      date: targetDate,
-      score: calculatedScore,
-      factors: { activityCount: recentActivity.count },
-      calculated: true
-    });
-  }
-  
-  res.json(score);
-});
+// bob-hb-legacyfix-001: the legacy GET /api/wellness/:userId handler was
+// removed entirely. It fabricated Math.min(100, count*5+50) scores when no
+// wellness_scores row existed, and served senior-UTC day keys while the rest
+// of the API keys by the senior's local day (post bob-hb-trackingfix-001).
+// The mobile app (all shipped builds vc33-vc47) calls only /api/v1/wellness;
+// see the bob-hb-legacyfix-001 result notes for the website follow-up.
 
 // Family Connections API - Protected routes
 app.post('/api/connections', authMiddleware, connectionLimiter, (req: AuthRequest, res) => {
