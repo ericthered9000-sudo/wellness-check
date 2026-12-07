@@ -1,7 +1,7 @@
 // Pattern detection and wellness scoring logic
 
 export interface WellnessScore {
-  score: number;
+  score: number | null;
   factors: {
     activity: number;
     consistency: number;
@@ -66,6 +66,18 @@ export function analyzeWellness(db: any, userId: string): WellnessScore {
   
   if (lastCharging.last_charge && isRecent(lastCharging.last_charge, 12)) {
     routineScore += 20;
+  }
+
+  // bob-hb-trackingfix-001: zero events in the 24-hour window means there is
+  // no signal to score. The old code fell through and returned the seeded
+  // baseline (50*0.4 + 80*0.3 + 60*0.3 = 62), so a phone that was not sharing
+  // anything rendered as a plausible green "62" on the family card. Report
+  // null instead so the UI can show "No data yet" honestly.
+  if (recentActivity.length === 0) {
+    return {
+      score: null,
+      factors: { activity: 0, consistency: 0, routine: 0, total: 0 },
+    };
   }
 
   // Calculate overall score
@@ -142,12 +154,81 @@ export function checkForAlerts(db: any, userId: string): string[] {
   return alerts;
 }
 
+// bob-hb-trackingfix-001: a senior's wellness day should follow the SENIOR'S
+// local calendar, not server-UTC. senior_profiles.timezone holds the IANA
+// zone (default 'America/Chicago').
+
+/**
+ * The senior's timezone from senior_profiles, or null when unknown.
+ */
+export function getSeniorTimezone(db: any, userId: string): string | null {
+  const row = db.prepare(
+    'SELECT timezone FROM senior_profiles WHERE user_id = ?'
+  ).get(userId) as { timezone?: string } | undefined;
+  if (row && row.timezone && row.timezone.length > 0) return row.timezone;
+  return null;
+}
+
+/**
+ * Today's date (YYYY-MM-DD) in the senior's local timezone.
+ * Intl 'en-CA' formats as plain YYYY-MM-DD. Unknown/invalid zone falls back
+ * to the previous UTC behavior.
+ */
+export function getSeniorLocalDate(db: any, userId: string): string {
+  const tz = getSeniorTimezone(db, userId) ?? 'UTC';
+  try {
+    return new Intl.DateTimeFormat('en-CA', { timeZone: tz }).format(new Date());
+  } catch {
+    return new Date().toISOString().split('T')[0];
+  }
+}
+
+/**
+ * SQLite datetime modifier that maps UTC event rows onto the senior's local
+ * calendar day, e.g. '- 360 minutes' for America/Chicago (CST). Derived from
+ * the CURRENT UTC offset, so an in-window DST switch can misbucket an event
+ * by one hour — accepted approximation for a trailing-N-day view. Returns ''
+ * when the senior has no usable timezone (callers fall back to plain UTC
+ * DATE()).
+ */
+export function localDayModifierForSenior(db: any, userId: string): string {
+  const tz = getSeniorTimezone(db, userId);
+  if (!tz) return '';
+  try {
+    const zoneName = new Intl.DateTimeFormat('en-US', {
+      timeZone: tz,
+      timeZoneName: 'shortOffset',
+    }).formatToParts(new Date())
+      .find((p: { type: string; value: string }) => p.type === 'timeZoneName')
+      ?.value ?? '';
+    const match = /^GMT([+-])(\d{1,2})(?::(\d{2}))?$/.exec(zoneName);
+    if (!match) return '';
+    const totalMinutes =
+      parseInt(match[2], 10) * 60 + parseInt(match[3] ?? '0', 10);
+    if (totalMinutes === 0) return '';
+    const sign = match[1];
+    // NOTE: SQLite requires the sign attached to the number ('-360 minutes');
+    // '- 360 minutes' parses to NULL.
+    return `${sign}${totalMinutes} minutes`;
+  } catch {
+    return '';
+  }
+}
+
 /**
  * Record wellness score for today
  */
-export function recordDailyScore(db: any, userId: string): number {
-  const today = new Date().toISOString().split('T')[0];
+export function recordDailyScore(db: any, userId: string): number | null {
+  const today = getSeniorLocalDate(db, userId);
   const scoreData = analyzeWellness(db, userId);
+
+  // bob-hb-trackingfix-001: no data — record nothing instead of a fake 62.
+  // wellness_scores.score is NOT NULL, so the honest null path is to SKIP the
+  // upsert (no row for the day) and return null; the score card then shows
+  // "No data yet" instead of a baseline that looks like real activity.
+  if (scoreData.score === null) {
+    return null;
+  }
 
   // Check if score already exists for today
   const existing = db.prepare(`

@@ -7,7 +7,7 @@ import { Router, Response } from 'express';
 import { logger } from '../utils/logger';
 import { authMiddleware } from '../middleware/auth';
 import { AuthRequest } from '../types/auth';
-import { analyzeWellness, recordDailyScore } from '../pattern';
+import { analyzeWellness, recordDailyScore, localDayModifierForSenior } from '../pattern';
 import { checkPermission } from '../permissions';
 import { sendSuccess, sendError, sendUnauthorized, sendForbidden } from '../utils/response';
 import * as betterSqlite3 from 'better-sqlite3';
@@ -76,15 +76,19 @@ export default (db: betterSqlite3.Database) => {
       const startDate = new Date();
       startDate.setDate(startDate.getDate() - days);
 
-      // Get historical scores from activity logs
+      // bob-hb-trackingfix-001: bucket by the SENIOR's local day, not server
+      // UTC, so a 6pm Central check-in lands on Mom's calendar day. The
+      // modifier is generated internally (sign + digits) — never user input.
+      const localMod = localDayModifierForSenior(db, req.params.userId);
+      const dateExpr = localMod ? `DATE(timestamp, '${localMod}')` : 'DATE(timestamp)';
       const history = db.prepare(`
-        SELECT 
-          DATE(timestamp) as date,
+        SELECT
+          ${dateExpr} as date,
           COUNT(*) as activity_count,
           SUM(CASE WHEN type = 'checkin' THEN 1 ELSE 0 END) as check_ins
         FROM activity_events
         WHERE user_id = ? AND timestamp >= ?
-        GROUP BY DATE(timestamp)
+        GROUP BY ${dateExpr}
         ORDER BY date DESC
       `).all(req.params.userId, startDate.toISOString()) as any[];
 
