@@ -90,18 +90,44 @@ export default (db: betterSqlite3.Database) => {
         WHERE user_id = ? AND timestamp >= ?
         GROUP BY ${dateExpr}
         ORDER BY date DESC
-      `).all(req.params.userId, startDate.toISOString()) as any[];
+      `).all(req.params.userId, startDate.toISOString()) as Array<{ date: string; activity_count: number; check_ins: number }>;
+
+      // bob-hb-legacyfix-001: history scores are the REAL stored wellness_scores
+      // values per senior-local day — no synthetic check_in*30 + activity*10
+      // formula. Days without a stored row report score:null (same semantics
+      // as the v1 GET after bob-hb-trackingfix-001); stored score rows for
+      // days without activity still appear (counts 0). Scores pass through
+      // verbatim — no clamping, no fabrication.
+      const scoreCutoffDate = new Date(startDate.getTime() - 2 * 24 * 60 * 60 * 1000)
+        .toISOString().split('T')[0];
+      const scoreRows = db.prepare(
+        'SELECT date, score FROM wellness_scores WHERE senior_id = ? AND date >= ?'
+      ).all(req.params.userId, scoreCutoffDate) as Array<{ date: string; score: number }>;
+      const scoreByDay = new Map(scoreRows.map((row) => [row.date, row.score]));
+
+      const activityByDay = new Map<string, { activityCount: number; checkIns: number }>();
+      for (const row of history) {
+        activityByDay.set(row.date, { activityCount: row.activity_count, checkIns: row.check_ins });
+      }
+      // Merge stored-score-only days into one set of calendar days.
+      const mergedDays = new Set(activityByDay.keys());
+      for (const row of scoreRows) {
+        if (!mergedDays.has(row.date)) {
+          activityByDay.set(row.date, { activityCount: 0, checkIns: 0 });
+        }
+      }
 
       res.json({
         success: true,
         data: {
-          history: history.map((row: any) => ({
-            date: row.date,
-            activityCount: row.activity_count,
-            checkIns: row.check_ins,
-            // Calculate approximate score based on activity
-            score: Math.min(100, Math.round((row.check_ins * 30 + row.activity_count * 10)))
-          }))
+          history: Array.from(activityByDay.entries())
+            .map(([date, counts]) => ({
+              date,
+              activityCount: counts.activityCount,
+              checkIns: counts.checkIns,
+              score: scoreByDay.has(date) ? (scoreByDay.get(date) as number) : null
+            }))
+            .sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0))
         }
       });
     } catch (error: any) {
