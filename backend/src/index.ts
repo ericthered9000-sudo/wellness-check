@@ -16,7 +16,6 @@ import medicationsRouter from './routes/medications';
 import reportsRouter from './routes/reports';
 import visitsRouter from './routes/visits';
 import wellnessRouter from './routes/wellness';
-import activityRoutes from './routes/activity';
 import alertsRoutes from './routes/alerts';
 import {
   pushAlertToFamilyDevices,
@@ -1272,10 +1271,10 @@ app.use('/api/v1/subscriptions', subscriptionsRouter(db));
 app.use('/api/auth', authRouter(db));
 app.use('/api/subscriptions', subscriptionsRouter(db));
 
-// Activity tracking routes - use legacy-compatible v1 aliases (the router file has a 
-// schema mismatch on the live deployment, so we mirror the working /api/activity 
-// handlers here at the v1 path for mobile app compatibility).
-// app.use('/api/v1/activity', activityRoutes(db));
+// Activity tracking routes - use legacy-compatible v1 aliases (the router file has a
+// schema mismatch on the live deployment, so we mirror the working /api/activity
+// handlers here at the v1 path for mobile app compatibility). routes/activity.ts is
+// deliberately NOT mounted; these inline handlers are the only /api/v1/activity surface.
 
 // v1 aliases for activity (mirror legacy /api/activity handlers so the mobile app works)
 app.post('/api/v1/activity', authMiddleware, (req: AuthRequest, res) => {
