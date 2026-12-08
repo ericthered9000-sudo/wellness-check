@@ -30,7 +30,7 @@ import { setVisitsRouteDb } from './routes/visits';
 import { setReportsDb } from './reports';
 import { checkPermission, PERMISSION_LEVELS } from './permissions';
 import authRouter from './routes/auth';
-import { authMiddleware } from './middleware/auth';
+import { authMiddleware, bindAuthDb } from './middleware/auth';
 import { AuthRequest } from './types/auth';
 import invitesRouter from './routes/invites';
 import accountRouter from './routes/account';
@@ -183,6 +183,20 @@ function runSchemaMigrations(database: betterSqlite3.Database): void {
     logger.info('FamilyShift schema loaded', { path: schemaPath });
   } catch (error) {
     logger.warn('FamilyShift schema load skipped', { error: (error as Error).message });
+  }
+
+  // 3) users.token_version — tessa-hb-security-001 (F7) real JWT revocation.
+  //    Fresh volumes get the column from the users DDL above; existing
+  //    persistent volumes (Railway) get it here. SQLite has no
+  //    ALTER TABLE ... ADD COLUMN IF NOT EXISTS, so guard on PRAGMA table_info.
+  //    Everyone defaults to version 0 and every pre-F7 token (no `tv` claim)
+  //    also evaluates as version 0, so the migration logs nobody out.
+  const usersHasCol = (name: string): boolean =>
+    (database.prepare('PRAGMA table_info(users)').all() as { name: string }[])
+      .some(c => c.name === name);
+  if (usersHasCol('id') && !usersHasCol('token_version')) {
+    logger.warn('Migrating users: adding token_version column (F7 token revocation)');
+    database.exec('ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0');
   }
 }
 
@@ -823,6 +837,7 @@ db.exec(`
     password_hash TEXT,
     display_name TEXT,
     role TEXT NOT NULL CHECK(role IN ('senior', 'family')),
+    token_version INTEGER NOT NULL DEFAULT 0,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
   );
   
@@ -987,6 +1002,11 @@ db.exec(`
   CREATE UNIQUE INDEX IF NOT EXISTS idx_subscriptions_user_unique ON subscriptions(user_id);
   CREATE INDEX IF NOT EXISTS idx_checkout_sessions_user ON checkout_sessions(user_id);
 `);
+
+// tessa-hb-security-001 (F7): bind the auth middleware's token-revocation
+// lookup AFTER the users table DDL (fresh volumes) + the runSchemaMigrations
+// token_version backfill (existing volumes) and BEFORE routes bind.
+bindAuthDb(db);
 
 // bob-hb-be002-fix2-001 (F1): single source of truth for activity event
 // types — the list is DERIVED from the live DB CHECK constraint on
@@ -1623,9 +1643,10 @@ app.post('/api/connections', authMiddleware, connectionLimiter, (req: AuthReques
     }
     
     // Rows are capped to the vocabulary the app already understands:
-    // permission_level stays owner-granted but normalized, role whitelisted
+    // permission_level must satisfy the family_connections CHECK
+    // ('view'|'alert'|'full'), role whitelisted
     // (tessa-hb-security-001 F4: no more body-set arbitrary grants).
-    const grantedPermission = ['view', 'edit', 'full'].includes(permissionLevel) ? permissionLevel : 'view';
+    const grantedPermission = ['view', 'alert', 'full'].includes(permissionLevel) ? permissionLevel : 'view';
     const grantedRole = ['viewer', 'editor', 'admin'].includes(role) ? role : 'viewer';
     const id = `${seniorId}-${familyMemberId}`;
     

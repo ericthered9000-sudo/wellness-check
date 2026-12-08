@@ -42,6 +42,13 @@ export interface JWTPayload {
   id: string;
   email: string;
   role: 'senior' | 'family';
+  /**
+   * tessa-hb-security-001 (F7): token version claim. Must match the owner's
+   * users.token_version or the auth middleware rejects the token. Tokens
+   * minted before F7 carry no `tv` at all — they evaluate as version 0, so
+   * the deploy logs nobody out.
+   */
+  tv?: number;
   iat: number;
   exp: number;
 }

@@ -165,12 +165,12 @@ export default (db: betterSqlite3.Database) => {
 
       const { email, password } = validation.data;
 
-      // Find user
+      // Find user (token_version feeds the F7 revocation gate)
       const user = db.prepare(`
-        SELECT id, email, role, password_hash
+        SELECT id, email, role, password_hash, token_version
         FROM users
         WHERE email = ?
-      `).get(email) as { id: string; email: string; role: string; password_hash: string } | undefined;
+      `).get(email) as { id: string; email: string; role: string; password_hash: string; token_version: number } | undefined;
 
       if (!user) {
         return res.status(401).json({
@@ -189,7 +189,7 @@ export default (db: betterSqlite3.Database) => {
       }
 
       // Generate token and set as httpOnly cookie
-      const token = generateToken({ id: user.id, email: user.email, role: user.role as 'senior' | 'family' });
+      const token = generateToken({ id: user.id, email: user.email, role: user.role as 'senior' | 'family', tokenVersion: user.token_version ?? 0 });
 
       res.cookie('auth_token', token, {
         httpOnly: true,
@@ -459,6 +459,12 @@ export default (db: betterSqlite3.Database) => {
       db.prepare('UPDATE password_reset_tokens SET used = 1 WHERE id = ?').run(tokenRow!.id);
       // Single-use hygiene: retire any other outstanding tokens for the account.
       db.prepare('UPDATE password_reset_tokens SET used = 1 WHERE email = ? AND used = 0').run(tokenRow!.email);
+
+      // tessa-hb-security-001 (F7): bump the account's token version so EVERY
+      // JWT minted before this reset (stolen sessions, other devices, cookies)
+      // is rejected at the auth gate. The response message already tells the
+      // user to sign in again.
+      db.prepare('UPDATE users SET token_version = COALESCE(token_version, 0) + 1 WHERE email = ?').run(tokenRow!.email);
 
       logger.info('Password reset completed');
       res.json({ success: true, message: 'Password updated. Sign in with your new password.' });
