@@ -2,6 +2,7 @@ import express from 'express';
 import { logger } from '../utils/logger';
 import { inviteLimiter } from '../middleware/rateLimit';
 import { authMiddleware } from '../middleware/auth';
+import { AuthRequest } from '../types/auth';
 
 const router = express.Router();
 
@@ -18,6 +19,15 @@ function generateInviteCode(): string {
 }
 
 export default (db: any) => {
+  // tessa-hb-security-001 (F1): the code-bearing endpoints leaked any senior's
+  // active invite code to any authenticated user. Gate both: the requester
+  // must be the senior themself or an actively connected family member.
+  const authorizedForSenior = (requesterId: string, seniorId: string): boolean =>
+    requesterId === seniorId ||
+    db.prepare(
+      'SELECT 1 FROM family_connections WHERE senior_id = ? AND family_member_id = ? LIMIT 1'
+    ).get(seniorId, requesterId) !== undefined;
+
   // Create invite_codes table if not exists
   db.exec(`
     CREATE TABLE IF NOT EXISTS invite_codes (
@@ -35,11 +45,17 @@ export default (db: any) => {
   `);
 
   // POST /api/invites - Generate new invite code for senior
-  router.post('/', (req, res) => {
+  router.post('/', (req: AuthRequest, res) => {
     const { seniorId } = req.body;
     
     if (!seniorId) {
       return res.status(400).json({ error: 'seniorId required' });
+    }
+    
+    // tessa-hb-security-001 (F1): ownership gate. The 403 reuses this route's
+    // generic 500 body so an unauthorized probe is not an enumeration oracle.
+    if (!req.user || !authorizedForSenior(req.user.id, seniorId)) {
+      return res.status(403).json({ error: 'Failed to generate invite code' });
     }
     
     const code = generateInviteCode();
@@ -155,8 +171,14 @@ export default (db: any) => {
   });
 
   // GET /api/invites/:seniorId - Get active invite code for senior
-  router.get('/:seniorId', (req, res) => {
+  router.get('/:seniorId', (req: AuthRequest, res) => {
     const { seniorId } = req.params;
+    
+    // tessa-hb-security-001 (F1): ownership gate. 403 reuses this route's
+    // exact 404 body (enum-safe: an unauthorized read looks like "no code").
+    if (!req.user || !authorizedForSenior(req.user.id, seniorId)) {
+      return res.status(403).json({ error: 'No active invite code' });
+    }
     
     try {
       // Check expiration in query - don't return expired codes

@@ -35,8 +35,6 @@ import { AuthRequest } from './types/auth';
 import invitesRouter from './routes/invites';
 import accountRouter from './routes/account';
 import subscriptionsRouter from './routes/subscriptions';
-import revenuecatRouter from './routes/revenuecat';
-import familyshiftRouter from './routes/familyshift';
 import { apiLimiter, checkinLimiter, connectionLimiter } from './middleware/rateLimit';
 
 const app = express();
@@ -174,12 +172,11 @@ function runSchemaMigrations(database: betterSqlite3.Database): void {
   // (be-002 handled separately below init: guarded startup hook
   // runBe002ActivityEventsMigration, called before routes bind.)
 
-  // 2) FamilyShift tables. routes/familyshift.ts reads caregiver_tasks,
-  //    care_journal, care_expenses, care_events and expense_splits, but
-  //    src/familyshift-schema.sql shipped in-tree without ever being wired to
-  //    startup -> every /api/v1/familyshift call failed with
-  //    "no such table: caregiver_tasks" -> 500. Load it idempotently
-  //    (every statement is IF NOT EXISTS).
+  // 2) FamilyShift tables (KEPT after tessa-hb-security-001 F2 removed the
+  //    /api/v1/familyshift route block: caregiver_tasks, care_journal,
+  //    care_expenses, care_events and expense_splits stay provisioned on both
+  //    fresh and persistent volumes). src/familyshift-schema.sql ships
+  //    in-tree; load it idempotently (every statement is IF NOT EXISTS).
   try {
     const schemaPath = path.join(__dirname, '..', 'src', 'familyshift-schema.sql');
     database.exec(readFileSync(schemaPath, 'utf8'));
@@ -1230,6 +1227,12 @@ initVisits(db as any);
 // v1 aliases for connections and invites
 app.get('/api/v1/connections/family/:familyMemberId', authMiddleware, (req: AuthRequest, res) => {
   const { familyMemberId } = req.params;
+  // tessa-hb-security-001 (F3): this alias previously served ANY family
+  // member's connections to any authenticated caller. Self-only, mirroring
+  // the legacy handler's guard and generic 403 body below.
+  if (req.user!.id !== familyMemberId) {
+    return res.status(403).json({ error: 'Access denied' });
+  }
   const connections = db.prepare(
     'SELECT fc.*, u.email as senior_email, u.display_name as senior_name FROM family_connections fc JOIN users u ON fc.senior_id = u.id WHERE fc.family_member_id = ? ORDER BY fc.created_at DESC'
   ).all(familyMemberId);
@@ -1241,9 +1244,9 @@ app.use('/api/v1/invites', invitesRouter(db));
 // Account management routes (delete account, get account info)
 app.use('/api/v1/account', accountRouter(db));
 
-// Subscription routes (plans, checkout, webhooks)
+// Subscription routes (native Google Play billing: plans, verify, tier reads;
+// tessa-hb-security-001 F6 removed the Stripe + RevenueCat route files)
 app.use('/api/v1/subscriptions', subscriptionsRouter(db));
-app.use('/api/v1/revenuecat', revenuecatRouter(db));
 
 // Legacy non-v1 aliases for HomeBeacon mobile app compatibility
 app.use('/api/auth', authRouter(db));
@@ -1397,9 +1400,6 @@ app.get('/api/v1/activity/:userId', authMiddleware, (req: AuthRequest, res) => {
 
 // Alerts routes (fall detection, no-movement alerts)
 app.use('/api/v1/alerts', alertsRoutes(db, io));
-
-// FamilyShift caregiver coordination routes
-app.use('/api/v1/familyshift', familyshiftRouter({ db }));
 
 // Permission helpers - DEPRECATED: Use authMiddleware instead
 // Keeping for backward compatibility but marking as deprecated
@@ -1564,13 +1564,31 @@ app.get('/api/activity/:userId', authMiddleware, (req: AuthRequest, res) => {
 app.post('/api/connections', authMiddleware, connectionLimiter, (req: AuthRequest, res) => {
   const { seniorId, familyMemberId, permissionLevel = 'view', role = 'viewer' } = req.body;
   
-  // Users can only create connections for themselves
-  if (req.user && req.user.id !== familyMemberId) {
+  if (!seniorId || !familyMemberId) {
+    return res.status(400).json({ error: 'Missing required fields: seniorId, familyMemberId' });
+  }
+  
+  // SECURITY (tessa-hb-security-001 F4): fail closed to OWNER CONSENT — the
+  // FamilyShift canAccessSenior pattern. The previous check (requester ===
+  // familyMemberId) let any authenticated user attach THEMSELVES to an
+  // arbitrary seniorId with a body-set permissionLevel/role. Only the senior
+  // (the data owner) may create a connection now, connecting an existing
+  // account. The app's live creation path is invite redemption
+  // (POST /api/v1/invites/redeem); no shipped build calls this route
+  // (HomeBeacon-Expo src grep 2026-12-08), so no live flow changes; the
+  // 403 body is unchanged from the old branch.
+  if (req.user!.id !== seniorId) {
     return res.status(403).json({ error: 'Cannot create connection for another user' });
   }
   
-  if (!seniorId || !familyMemberId) {
-    return res.status(400).json({ error: 'Missing required fields: seniorId, familyMemberId' });
+  if (familyMemberId === seniorId) {
+    return res.status(400).json({ error: 'Failed to create connection' });
+  }
+  
+  // Owner consent connects an EXISTING account only (consent never mints users).
+  const targetUser = db.prepare('SELECT id FROM users WHERE id = ?').get(familyMemberId) as { id: string } | undefined;
+  if (!targetUser) {
+    return res.status(404).json({ error: 'Failed to create connection' });
   }
   
   // SECURITY: Check subscription limits before allowing new connection
@@ -1604,13 +1622,18 @@ app.post('/api/connections', authMiddleware, connectionLimiter, (req: AuthReques
       });
     }
     
+    // Rows are capped to the vocabulary the app already understands:
+    // permission_level stays owner-granted but normalized, role whitelisted
+    // (tessa-hb-security-001 F4: no more body-set arbitrary grants).
+    const grantedPermission = ['view', 'edit', 'full'].includes(permissionLevel) ? permissionLevel : 'view';
+    const grantedRole = ['viewer', 'editor', 'admin'].includes(role) ? role : 'viewer';
     const id = `${seniorId}-${familyMemberId}`;
     
     const stmt = db.prepare(
       'INSERT INTO family_connections (id, senior_id, family_member_id, permission_level, role) VALUES (?, ?, ?, ?, ?)'
     );
-    stmt.run(id, seniorId, familyMemberId, permissionLevel, role);
-    res.status(201).json({ id, seniorId, familyMemberId, permissionLevel, role });
+    stmt.run(id, seniorId, familyMemberId, grantedPermission, grantedRole);
+    res.status(201).json({ id, seniorId, familyMemberId, permissionLevel: grantedPermission, role: grantedRole });
   } catch (error: any) {
     if (error.code === 'SQLITE_CONSTRAINT') {
       return res.status(409).json({ error: 'Connection already exists' });
@@ -1644,12 +1667,14 @@ app.post('/api/connections/:id/role', authMiddleware, (req: AuthRequest, res) =>
     return res.status(404).json({ error: 'Connection not found' });
   }
   
-  // Only the family member or an admin can update the role
-  if (req.user && req.user.id !== connection.family_member_id) {
-    // Check if user is admin on this connection
-    if (connection.role !== 'admin') {
-      return res.status(403).json({ error: 'Access denied' });
-    }
+  // SECURITY (tessa-hb-security-001 F5): only the connection's own family
+  // member may set a role. The removed branch granted ANY authenticated user
+  // access whenever the TARGET connection's row role read 'admin' (and the
+  // senior always failed the family_member check) — an authorization
+  // inversion reading the very row it was guarding. Fail closed; the generic
+  // 403 body is unchanged.
+  if (!req.user || req.user.id !== connection.family_member_id) {
+    return res.status(403).json({ error: 'Access denied' });
   }
   
   try {
